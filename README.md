@@ -1,22 +1,4 @@
 # Alptis Data Challenge: churn prediction
-
-**Project:** predict individual contract cancellations (churn) within a 6-month horizon.  
-**Context:** ENSAE 3rd Year Data Challenge (2025-2026).  
-**Platform:** GENES Onyxia.
-
----
-
-## 👥 Team & Responsibilities
-
-| Student | Focus Area | Status |
-| :--- | :--- | :--- |
-| **Crespin** | `data_portefeuille` + **Master Merge & Modeling** | 🔄 In Progress |
-| **Mathis** | `data_impaye` (Unpaid premiums) | ✅ **Done** |
-| **Thomas** | `data_consommation` (Healthcare expenses) | ⏳ To Do |
-| **Bouna** | `data_reclamation` (Complaints/Claims) | ⏳ To Do |
-
----
-
 ## 📂 Repository Structure
 
 To ensure reproducibility and easy merging, we follow this structure:
