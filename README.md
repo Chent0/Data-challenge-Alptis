@@ -7,6 +7,7 @@ To ensure reproducibility and easy merging, we follow this structure:
 ```text
 PROJET_ALPTIS/
 │
+├── data_externe/             # External files used
 ├── data/
 │   ├── raw/                  # Source files (Read-only / S3)
 │   ├── processed/            # Processed files
@@ -50,8 +51,8 @@ PROJET_ALPTIS/
     *   Flean data (dates, types).
     *   **Feature Engineering:** aggregate transactional data to create **client-level indicators** (e.g., *Total amount unpaid*, *Frequency of claims*, *Avg consumption*).
 3.  **Output:** save the processed dataframe as a `.csv` in `data/processed/`.
-4.  **Merge:** Crespin joins all processed CSVs onto the main `Portefeuille` base using `client_code` (Left Join).
-5.  **Model:** Train baseline models (Logistic Regression, Random Forest) on the merged dataset.
+4.  **Merge:** join all processed CSVs onto the dataset
+5.  **Model:** Train baseline models on the merged dataset.
 
 ---
 
@@ -60,8 +61,8 @@ PROJET_ALPTIS/
 ### Phase 1: Preprocessing & Aggregation (Deadline: Monday Night)
 - [x] **Portefeuille (Crespin)** 
 - [x] **Impayés (Mathis)**
-- [ ] **Consommation (Thomas)** 
-- [ ] **Réclamation (Bouna)** 
+- [x] **Consommation (Thomas)** 
+- [x] **Réclamation (Bouna)** 
 
 ### Phase 2: Consolidation
 - [ ] **Documentation:** ensure each folder in `docs/` explains how to fill NaNs after merging.
