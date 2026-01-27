@@ -4,3 +4,7 @@ matplotlib
 seaborn
 openpyxl
 s3fs
+dotenv
+scikit-learn
+xgboost
+pyarrow
