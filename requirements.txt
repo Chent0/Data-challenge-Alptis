@@ -1,10 +1,7 @@
 pandas
 numpy
-matplotlib
-seaborn
-openpyxl
 s3fs
-dotenv
+python-dotenv
 scikit-learn
-xgboost
-pyarrow
+sentence-transformers
+torch
