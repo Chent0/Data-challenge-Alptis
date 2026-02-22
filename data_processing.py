@@ -312,14 +312,14 @@ for set_name in ['train', 'val', 'eval']:
     
     #Features Conso
     feat_conso = generer_features_conso(df_conso, date_ref, date_s1, date_s2)
-    feat_conso.to_csv(f"s3://projet-bdc-alptis-g1/data/{set_name}_consommations_traitees.csv", index=False)
+    feat_conso.to_csv(f"s3://projet-bdc-alptis-g1/data/processed/{set_name}_consommations_traitees.csv", index=False)
     #Features Impayés
     feat_impayes = generer_features_impayes(df_impaye, date_ref)
-    feat_conso.to_csv(f"s3://projet-bdc-alptis-g1/data/{set_name}_impayes_traitees.csv", index=False)
+    feat_impayes.to_csv(f"s3://projet-bdc-alptis-g1/data/processed/{set_name}_impayes_traitees.csv", index=False)
 
     #Features Réclamations
     feat_recla = generer_features_reclamations(df_recla, date_ref)
-    feat_recla.to_csv(f"s3://projet-bdc-alptis-g1/data/{set_name}_recla_traitees.csv", index=False)
+    feat_recla.to_csv(f"s3://projet-bdc-alptis-g1/data/processed/{set_name}_recla_traitees.csv", index=False)
 
     #Portefeuille
 
