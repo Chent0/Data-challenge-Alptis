@@ -1,74 +1,51 @@
-# Alptis Data Challenge: churn prediction
+# Alptis Data Challenge: Churn Prediction
 
-## 📂 Repository Structure
+This repository contains the code for predicting customer churn for a broker insurer (Alptis). 
 
-To ensure reproducibility and easy merging, we follow this structure:
+The pipeline automatically downloads raw data from AWS S3, applies domain-specific feature engineering, runs NLP on customer emails, and saves the ready-to-use aggregated features back to S3.
+
+## Repository Structure
+
+The project is structured to separate configuration, core logic, and orchestration.
 
 ```text
 PROJET_ALPTIS/
 │
-├── data_externe/             # External files used
-├── data/
-│   ├── raw/                  # Source files (Read-only / S3)
-│   ├── processed/            # Processed files
-│   └── final/                # Final merged dataset for Modeling
-│
-├── docs/                     # Documentation 
-│   ├── README_IMPAYES.md     # Specific documentation for unpaid data
-│   └── ...                   # Docs for other datasets
-│
-├── notebooks/                # Working notebooks
-│   ├── 01_preprocessing_portefeuille_Crespin.ipynb
-│   ├── 01_preprocessing_impayes_Mathis.ipynb
-│   ├── 01_preprocessing_conso_Thomas.ipynb
-│   ├── 01_preprocessing_reclam_Bouna.ipynb
-│   └── 02_merge_and_baseline_Crespin.ipynb
-│
-├── reports/                  # Deliverables
-│   ├── figures/              # Exported PNGs for reports
-│   └── presentation_latex/   # Source code for Beamer/Slides
-│
+├── main.py                   # Main entry point to run the pipeline
+├── data_processing.py        # Script that does the same thing as main.py
 ├── requirements.txt          # Python dependencies
-└── README.md                 # Project Overview
+│
+├── src/                      # Core pipeline source code
+│   ├── config/
+│   │   └── settings.py       # Global variables, dates, and S3 paths
+│   ├── utils/
+│   │   └── s3_client.py      # S3 connection and file handling
+│   ├── features/             # Feature engineering logic per domain
+│   │   ├── base.py           
+│   │   ├── consommations.py  # Health claims
+│   │   ├── impayes.py        # Unpaid bills 
+│   │   ├── reclamations.py   # Formal complaints 
+│   │   └── interactions.py   # Emails & calls + NLP 
+│   └── pipeline/
+│       └── orchestrator.py   # Coordinates data loading, processing, and saving
+│
+├── notebooks/                # Notebooks
+│   └── ...                   
+│
+├── docs/                     # Documentation regarding data choices
+└── reports/                  # Deliverables, PNGs, and LaTeX/Beamer source
 ```
 
----
+## How to Run the Pipeline
 
-## ⚙️ Setup & Installation
+Simply execute the main script from your terminal:
 
-1.  **Environment:** use a Jupyter Data Science service on Onyxia.
-2.  **Dependencies:** install required libraries (especially `s3fs` for data access).
-    ```bash
-    pip install -r requirements.txt
-    ```
+```bash
+python main.py
+```
 
----
+Or: 
 
-## 🚀 Workflow Strategy
-
-1.  **Split:** each member works on their specific dataset in a dedicated notebook.
-2.  **Process:**
-    *   Flean data (dates, types).
-    *   **Feature Engineering:** aggregate transactional data to create **client-level indicators** (e.g., *Total amount unpaid*, *Frequency of claims*, *Avg consumption*).
-3.  **Output:** save the processed dataframe as a `.csv` in `data/processed/`.
-4.  **Merge:** join all processed CSVs onto the dataset
-5.  **Model:** Train baseline models on the merged dataset.
-
----
-
-## ✅ Task List (Roadmap)
-
-### Phase 1: Preprocessing & Aggregation (Deadline: Monday Night)
-- [x] **Portefeuille (Crespin)** 
-- [x] **Impayés (Mathis)**
-- [x] **Consommation (Thomas)** 
-- [x] **Réclamation (Bouna)** 
-
-### Phase 2: Consolidation
-- [ ] **Documentation:** ensure each folder in `docs/` explains how to fill NaNs after merging.
-- [ ] **Master Merge:** join all 4 datasets into `data/final/base_complete.csv`.
-- [ ] **Review:** check for data leakage (ensure no future data is used).
-
-### Phase 3: Deliverables
-- [ ] **LaTeX Presentation:** compile individual parts into the main Beamer.
-- [ ] **Baseline Model:** first churn prediction results.
+```bash
+python data_processing.py
+```

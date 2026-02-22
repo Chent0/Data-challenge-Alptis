@@ -2,13 +2,20 @@ import pandas as pd
 import numpy as np
 import s3fs
 import os
+import pickle
+import torch
+from sentence_transformers import SentenceTransformer
+from sklearn.decomposition import PCA
 
 S3_ENDPOINT_URL = "https://" + os.environ["AWS_S3_ENDPOINT"]
 fs = s3fs.S3FileSystem(client_kwargs={'endpoint_url': S3_ENDPOINT_URL})
-#chargement des données
+
+# Chargement des données
 BUCKET_train = "s3://projet-bdc-data/alptis/training"
 BUCKET_val   = "s3://projet-bdc-data/alptis/validation"
 BUCKET_eval  = "s3://projet-bdc-data/alptis/evaluation"
+OUTPUT_DIR   = "s3://projet-bdc-alptis-g1/data/processed"
+EMBED_DIR    = "s3://projet-bdc-alptis-g1/data/embeddings"
 
 
 #Configuration des chemins et des suffixes
@@ -30,7 +37,7 @@ config_sets = {
     }
 }
 
-categories = ['consommations', 'impayes', 'reclamations', 'portefeuille']
+categories = ['consommations', 'impayes', 'reclamations', 'interactions', 'portefeuille']
 datasets = {}
 
 print("Début du chargement des fichiers...")
@@ -292,6 +299,125 @@ def generer_features_reclamations(df_input, date_ref_str):
     
     return df_agg
 
+def generer_features_interactions(df_input, date_ref_str, set_name):
+    """
+    Génère les features liées aux interactions (appels, emails) avec NLP.
+    Gère correctement l'entraînement de la PCA (uniquement sur le train).
+    """
+    df = df_input.copy()
+    date_reference = pd.to_datetime(date_ref_str)
+    df['interaction_date'] = pd.to_datetime(df['interaction_date'])
+    
+    # Anti-leakage
+    df = df[df['interaction_date'] < date_reference]
+
+    # Nettoyage NLP basique
+    df['text_clean'] = df['interaction_texte_mail'].fillna('').str.lower()
+    df['text_clean'] = df['text_clean'].str.normalize('NFKD').str.encode('ascii', errors='ignore').str.decode('utf-8')
+
+    # Regex (utilisation des groupes non-capturants (?:) pour éviter les warnings Pandas)
+    price_pattern = r'\b(?:cher|augmentation|tarif|prime|hausse|trop)\b'
+    comp_pattern = r'\b(?:devis|comparatif|ailleurs|concurrence|moins cher)\b'
+    depart_pattern = r'\b(?:resilier|resiliation|loi hamon|cloture|quitter|fin de contrat)\b'
+
+    df['has_price'] = df['text_clean'].str.contains(price_pattern, regex=True, na=False).astype(int)
+    df['has_competition'] = df['text_clean'].str.contains(comp_pattern, regex=True, na=False).astype(int)
+    df['has_departure'] = df['text_clean'].str.contains(depart_pattern, regex=True, na=False).astype(int)
+
+    # Variables temporelles
+    date_3m = date_reference - pd.Timedelta(days=90)
+    df['is_recent_3m'] = (df['interaction_date'] >= date_3m).astype(int)
+
+    # Gestion des Embeddings et de la PCA
+    if not df['interaction_texte_mail'].isna().all():
+        unique_mails = df['interaction_texte_mail'].dropna().unique().tolist()
+        embed_path = f"{EMBED_DIR}/{set_name}_mail_to_embedding.pkl"
+        pca_path = f"{EMBED_DIR}/pca_model.pkl"
+        
+        # 1. Calcul ou chargement des Embeddings
+        if fs.exists(embed_path):
+            print(f"   -> Chargement des embeddings depuis S3 ({set_name})")
+            with fs.open(embed_path, 'rb') as f:
+                mail_to_embedding = pickle.load(f)
+        else:
+            print(f"   -> Calcul des embeddings pour {set_name} (Patientez...)")
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            model = SentenceTransformer('paraphrase-multilingual-MiniLM-L12-v2', device=device)
+            raw_embeddings = model.encode(unique_mails, show_progress_bar=True, batch_size=32)
+            mail_to_embedding = dict(zip(unique_mails, raw_embeddings))
+            with fs.open(embed_path, 'wb') as f:
+                pickle.dump(mail_to_embedding, f)
+                
+        embeddings_matrix = np.array([mail_to_embedding[mail] for mail in unique_mails])
+        
+        # 2. PCA (Apprentissage sur Train, Application sur Val/Eval)
+        if set_name == 'train':
+            pca = PCA(n_components=5)
+            pca_results = pca.fit_transform(embeddings_matrix)
+            with fs.open(pca_path, 'wb') as f:
+                pickle.dump(pca, f)
+        else:
+            if fs.exists(pca_path):
+                with fs.open(pca_path, 'rb') as f:
+                    pca = pickle.load(f)
+                pca_results = pca.transform(embeddings_matrix)
+            else:
+                raise FileNotFoundError("Modèle PCA introuvable. Traitez le dataset 'train' en premier.")
+                
+        # Ajout des axes sémantiques
+        semantic_cols = [f'semantic_axis_{i+1}' for i in range(5)]
+        df_semantic = pd.DataFrame(pca_results, columns=semantic_cols)
+        df_semantic['interaction_texte_mail'] = unique_mails
+        
+        df = pd.merge(df, df_semantic, on='interaction_texte_mail', how='left')
+        for col in semantic_cols:
+            df[col] = df[col].fillna(0)
+    
+    # Agrégation finale
+    agg_logic = {
+        'interaction_date': ['count', 'max', 'min'],
+        'is_recent_3m': ['sum'],
+        'has_price': ['sum'],
+        'has_competition': ['sum'],
+        'has_departure': ['sum'],
+        'interaction_est_transferee_service_reclamation': ['sum'],
+        'interaction_est_externalisee': [lambda x: (x == 0).sum()]
+    }
+    
+    semantic_cols = [c for c in df.columns if 'semantic_axis' in c]
+    for col in semantic_cols:
+        agg_logic[col] = ['mean', 'max', 'last']
+
+    df_agg = df.sort_values('interaction_date').groupby('client_code').agg(agg_logic)
+
+    # Aplatissement des noms de colonnes
+    df_agg.columns = [f"{col}_{stat}" if isinstance(stat, str) and stat != '<lambda>' else col for col, stat in df_agg.columns]
+    df_agg = df_agg.reset_index()
+
+    rename_map = {
+        'interaction_date_count': 'interaction_total_volume',
+        'interaction_date_max': 'interaction_last_date',
+        'interaction_date_min': 'interaction_first_date',
+        'is_recent_3m_sum': 'interaction_volume_3m',
+        'interaction_est_transferee_service_reclamation_sum': 'interaction_complaints',
+        'interaction_est_externalisee': 'interaction_internal'
+    }
+    df_agg = df_agg.rename(columns=rename_map)
+
+    # Ratios temporels
+    df_agg['interaction_recency_days'] = (date_reference - df_agg['interaction_last_date']).dt.days
+    df_agg['interaction_tenure_days'] = (date_reference - df_agg['interaction_first_date']).dt.days
+    intervals = np.maximum(df_agg['interaction_total_volume'] - 1, 1)
+    df_agg['interaction_avg_days_between'] = (df_agg['interaction_tenure_days'] - df_agg['interaction_recency_days']) / intervals
+
+    total_vol = df_agg['interaction_total_volume']
+    df_agg['interaction_rate_complaints'] = df_agg['interaction_complaints'] / total_vol
+    df_agg['interaction_rate_internal'] = df_agg['interaction_internal'] / total_vol
+    df_agg['interaction_velocity_ratio'] = df_agg['interaction_volume_3m'] / total_vol
+    df_agg['interaction_comparison_flag'] = (df_agg['has_competition_sum'] > 0).astype(int)
+
+    return df_agg.drop(columns=['interaction_last_date', 'interaction_first_date'])
+
 
 
 ##### Appliquer les fonctions #############
@@ -299,9 +425,10 @@ def generer_features_reclamations(df_input, date_ref_str):
 for set_name in ['train', 'val', 'eval']:
     
     #dataframes
-    df_conso = datasets[set_name]['consommations']
-    df_impaye = datasets[set_name]['impayes']
-    df_recla = datasets[set_name]['reclamations']
+    df_conso = datasets[set_name].get('consommations')
+    df_impaye = datasets[set_name].get('impayes')
+    df_recla = datasets[set_name].get('reclamations')
+    df_inter = datasets[set_name].get('interactions')
     
     # On définit la date de référence selon le set (2023 pour train, 2024 pour val/eval)
     date_ref = '2023-12-01' if set_name == 'train' else '2024-12-01'
@@ -310,24 +437,34 @@ for set_name in ['train', 'val', 'eval']:
     
     print(f"Création des features pour {set_name} (Ref: {date_ref})...")
     
-    #Features Conso
-    feat_conso = generer_features_conso(df_conso, date_ref, date_s1, date_s2)
-    feat_conso.to_csv(f"s3://projet-bdc-alptis-g1/data/processed/{set_name}_consommations_traitees.csv", index=False)
-    #Features Impayés
-    feat_impayes = generer_features_impayes(df_impaye, date_ref)
-    feat_impayes.to_csv(f"s3://projet-bdc-alptis-g1/data/processed/{set_name}_impayes_traitees.csv", index=False)
+    # Consommations
+    if df_conso is not None:
+        feat_conso = generer_features_conso(df_conso, date_ref, date_s1, date_s2)
+        with fs.open(f"{OUTPUT_DIR}/{set_name}_consommations_traitees.csv", "wb") as f_out:
+            feat_conso.to_csv(f_out, sep=";", index=False)
+        datasets[set_name]['features_conso'] = feat_conso
 
-    #Features Réclamations
-    feat_recla = generer_features_reclamations(df_recla, date_ref)
-    feat_recla.to_csv(f"s3://projet-bdc-alptis-g1/data/processed/{set_name}_recla_traitees.csv", index=False)
+    # Impayés
+    if df_impaye is not None:
+        feat_impayes = generer_features_impayes(df_impaye, date_ref)
+        with fs.open(f"{OUTPUT_DIR}/{set_name}_impayes_traitees.csv", "wb") as f_out:
+            feat_impayes.to_csv(f_out, sep=";", index=False)
+        datasets[set_name]['features_impayes'] = feat_impayes
+
+    # Réclamations
+    if df_recla is not None:
+        feat_recla = generer_features_reclamations(df_recla, date_ref)
+        with fs.open(f"{OUTPUT_DIR}/{set_name}_reclamations_traitees.csv", "wb") as f_out:
+            feat_recla.to_csv(f_out, sep=";", index=False)
+        datasets[set_name]['features_recla'] = feat_recla
+
+    # Interactions
+    if df_inter is not None:
+        feat_inter = generer_features_interactions(df_inter, date_ref, set_name)
+        with fs.open(f"{OUTPUT_DIR}/{set_name}_interactions_traitees.csv", "wb") as f_out:
+            feat_inter.to_csv(f_out, sep=";", index=False)
+        datasets[set_name]['features_interactions'] = feat_inter
 
     #Portefeuille
 
-
-    # Sauvegarde dans le dictionnaire pour usage ultérieur
-    datasets[set_name]['features_conso'] = feat_conso
-    datasets[set_name]['features_impayes'] = feat_impayes
-    datasets[set_name]['features_recla'] = feat_recla
-
 print("Traitement terminé pour tous les sets.")
-
