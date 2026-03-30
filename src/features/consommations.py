@@ -22,19 +22,35 @@ class ConsommationsEngineer(FeatureEngineer):
         df['frais_S1'] = np.where(mask_s1, df['frais_reels'], 0)
         df['frais_S2'] = np.where(mask_s2, df['frais_reels'], 0)
 
-        features = df.groupby('client_code').agg(
-            total_frais_12m=('frais_reels', 'sum'),
-            total_rac_12m=('reste_a_charge', 'sum'),
-            sum_frais_s1=('frais_S1', 'sum'),
-            sum_frais_s2=('frais_S2', 'sum'),
-            derniere_date_activite=('date_dt', 'max'),
-            nb_mois_actifs=('annee_mois_paiement', 'nunique')
-        ).reset_index()
+        agg_dict = {
+            'frais_reels': 'sum',
+            'reste_a_charge': 'sum',
+            'date_dt': 'max',
+            'annee_mois_paiement': 'nunique',
+            'frais_S1': 'sum',
+            'frais_S2': 'sum'
+            }
+
+        for cat in ['hospitalisation', 'soins_medicaux', 'pharmacie', 'optique', 'dentaire', 'divers']:
+            agg_dict[f'frais_reels_{cat}'] = 'sum'
+            agg_dict[f'reste_a_charge_{cat}'] = 'sum'
+            agg_dict[f'nb_decomptes_{cat}'] = 'sum'
+
+        #Agrégation
+        features = df.groupby('client_code').agg(agg_dict).reset_index()
+        features = features.rename(columns={
+            'frais_reels': 'total_frais_12m',
+            'reste_a_charge': 'total_rac_12m',
+            'date_dt': 'derniere_date_activite',
+            'annee_mois_paiement': 'nb_mois_actifs',
+            'frais_S1': 'sum_frais_s1',
+            'frais_S2': 'sum_frais_s2'
+        })
 
         features['recence_mois'] = (self.date_ref.year - features['derniere_date_activite'].dt.year) * 12 + \
                                    (self.date_ref.month - features['derniere_date_activite'].dt.month)
         
-        features['tendance_evolution'] = (features['sum_frais_s2'] - features['sum_frais_s1']) / (features['sum_frais_s1'] + 1)
+        features['tendance_evolution'] = (features['sum_frais_s2'] - features['sum_frais_s1'])
         features['taux_rac'] = features['total_rac_12m'] / (features['total_frais_12m'] + 1)
 
         return features.drop(columns=['derniere_date_activite'])
