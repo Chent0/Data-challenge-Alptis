@@ -23,6 +23,7 @@ class ConsommationsEngineer(FeatureEngineer):
         df['frais_S2'] = np.where(mask_s2, df['frais_reels'], 0)
 
         agg_dict = {
+            'nb_decomptes': 'sum',
             'frais_reels': 'sum',
             'reste_a_charge': 'sum',
             'date_dt': 'max',
@@ -52,5 +53,10 @@ class ConsommationsEngineer(FeatureEngineer):
         
         features['tendance_evolution'] = (features['sum_frais_s2'] - features['sum_frais_s1'])
         features['taux_rac'] = features['total_rac_12m'] / (features['total_frais_12m'] + 1)
+
+        colonnes_a_remplir = [col for col in features.columns if col not in ['client_code', 'recence_mois']]
+        features[colonnes_a_remplir] = features[colonnes_a_remplir].fillna(0)
+    
+        features = features.reset_index()
 
         return features.drop(columns=['derniere_date_activite'])
