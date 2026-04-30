@@ -1,0 +1,1879 @@
+================================================================================
+Analyse du Dépôt : data_challenge
+Chemin Absolu : /home/mathisdumont/dev/ENSAE/data_challenge
+Généré par : dump.py
+Fichier de Sortie : mon_analyse5.txt
+Date de l'analyse : 2026-04-30 15:18:00
+================================================================================
+
+Structure du Dépôt :
+--------------------------------------------------------------------------------
+data_challenge/
+├── Data-challenge-Alptis/
+│   ├── data/
+│   │   ├── final/
+│   │   │   └── base_complete_modeling.csv
+│   │   ├── processed/
+│   │   │   ├── consommations.csv
+│   │   │   ├── impayes.csv
+│   │   │   ├── portefeuille.csv
+│   │   │   └── reclamations.csv
+│   │   └── raw/
+│   │       ├── apprentissage_consommations_2023_11.csv
+│   │       ├── apprentissage_impayes_2023_11.csv
+│   │       ├── apprentissage_portefeuille_2023_11.csv
+│   │       └── apprentissage_reclamations_2023_11.csv
+│   ├── data_externe/
+│   │   ├── couverture-sas.csv
+│   │   ├── effectif_personnel.csv
+│   │   ├── patients-longueduree-annuelle.csv
+│   │   └── Taux_chomage.xlsx
+│   ├── divers/
+│   ├── docs/
+│   │   ├── 00_intro.md
+│   │   ├── 01_pretraitement_impayes.md
+│   │   └── 01_pretraitement_reclamations.md
+│   ├── dumps/
+│   │   ├── script1.py
+│   │   └── script2.py
+│   ├── reports/
+│   │   └── figures/
+│   │       ├── impayes_montants.png
+│   │       ├── impayes_types_action.png
+│   │       ├── model_results.png
+│   │       ├── mois_actifs.png
+│   │       ├── reclamations_issues.png
+│   │       ├── reclamations_motifs.png
+│   │       ├── shap_summary_plot.png
+│   │       └── taux_rac.png
+│   ├── src/
+│   │   ├── config/
+│   │   │   ├── __init__.py
+│   │   │   └── settings.py
+│   │   ├── features/
+│   │   │   ├── __init__.py
+│   │   │   ├── base.py
+│   │   │   ├── consommations.py
+│   │   │   ├── impayes.py
+│   │   │   ├── interactions.py
+│   │   │   └── reclamations.py
+│   │   ├── modelisation/
+│   │   │   └── train.py
+│   │   ├── pipeline/
+│   │   │   ├── __init__.py
+│   │   │   └── orchestrator.py
+│   │   ├── utils/
+│   │   │   ├── __init__.py
+│   │   │   └── s3_client.py
+│   │   └── __init__.py
+│   ├── .env
+│   ├── .gitignore
+│   ├── data_processing.py
+│   ├── main.py
+│   ├── README.md
+│   └── requirements.txt
+└── kick_off_data_challenge.pptx
+
+
+Contenu des Fichiers Sélectionnés :
+================================================================================
+
+--- Fichier : Data-challenge-Alptis/data_processing.py (Python) ---
+import pandas as pd
+import numpy as np
+import s3fs
+import os
+import pickle
+import torch
+import warnings
+from sentence_transformers import SentenceTransformer
+from sklearn.decomposition import PCA
+
+# Ignorer les warnings de pandas
+warnings.filterwarnings('ignore')
+
+S3_ENDPOINT_URL = "https://" + os.environ["AWS_S3_ENDPOINT"]
+fs = s3fs.S3FileSystem(client_kwargs={'endpoint_url': S3_ENDPOINT_URL})
+
+# Chargement des données
+BUCKET_train = "s3://projet-bdc-data/alptis/training"
+BUCKET_val   = "s3://projet-bdc-data/alptis/validation"
+BUCKET_eval  = "s3://projet-bdc-data/alptis/evaluation"
+OUTPUT_DIR   = "s3://projet-bdc-alptis-g1/data/processed"
+EMBED_DIR    = "s3://projet-bdc-alptis-g1/data/embeddings"
+
+# Configuration des chemins et des suffixes
+config_sets = {
+    'train': {
+        'bucket': BUCKET_train, 
+        'prefix': 'apprentissage', 
+        'date': '2023_11'
+    },
+    'val': {
+        'bucket': BUCKET_val,   
+        'prefix': 'validation',    
+        'date': '2024_11'
+    },
+    'eval': {
+        'bucket': BUCKET_eval,  
+        'prefix': 'evaluation',    
+        'date': '2024_11'
+    }
+}
+
+categories = ['consommations', 'impayes', 'reclamations', 'interactions', 'portefeuille']
+datasets = {}
+
+print("Début du chargement des fichiers...")
+
+for set_name, conf in config_sets.items():
+    datasets[set_name] = {} 
+    
+    for cat in categories:
+        file_name = f"{conf['prefix']}_{cat}_{conf['date']}.csv"
+        full_path = f"{conf['bucket']}/{file_name}"
+        
+        try:
+            print(f"Chargement de {set_name} - {cat} ...")
+            
+            with fs.open(full_path, mode="rb") as file_in:
+                # low_memory=False pour éviter le DtypeWarning sur la base portefeuille (mix de str/int)
+                datasets[set_name][cat] = pd.read_csv(file_in, sep=";", low_memory=False)
+                
+        except FileNotFoundError:
+            print(f"ATTENTION : Le fichier {full_path} n'existe pas.")
+        except Exception as e:
+            print(f"Erreur lors du chargement de {full_path} : {e}")
+
+print("\n--- Chargement terminé ! ---")
+
+
+###### IMPAYES ##########
+def generer_features_impayes(df_input, date_ref_str):
+    df = df_input.copy()
+    date_reference = pd.to_datetime(date_ref_str)
+    
+    date_cols = ['impaye_date_debut_action', 'impaye_date_fin_action']
+    for col in date_cols:
+        df[col] = pd.to_datetime(df[col], errors='coerce')
+        
+    df = df[df['impaye_date_debut_action'] < date_reference]
+
+    gravite_map = {
+        '1er Impayé': 1, '2ème Impayé': 2, '1ere lettre de relance': 3,
+        'Mise en demeure': 4, 'Suspension de garanties': 5,
+        'Annonce du contentieux': 6, 'En recouvrement': 7
+    }
+    df['gravite_score'] = df['impaye_type_action'].map(gravite_map).fillna(0)
+
+    cond_pas_fini = df['impaye_date_fin_action'].isna()
+    cond_fini_plus_tard = df['impaye_date_fin_action'] > date_reference
+    df['impaye_actif'] = np.where(cond_pas_fini | cond_fini_plus_tard, 1, 0)
+
+    df_agg = df.groupby('client_code').agg({
+        'impaye_numero_dossier': 'count',             
+        'impaye_montant_cotisation_impayee': ['sum', 'mean', 'max'], 
+        'impaye_date_debut_action': 'max',            
+        'gravite_score': 'max',                       
+        'impaye_actif': 'max'                         
+    })
+
+    df_agg.columns = [
+        'nb_impayes_historique', 'montant_total_impayes', 'montant_moyen_impayes', 
+        'montant_max_impayes', 'date_dernier_impaye', 'gravite_max_atteinte',
+        'est_en_impaye_actuellement'
+    ]
+    df_agg = df_agg.reset_index()
+
+    df_agg['jours_depuis_dernier_impaye'] = (date_reference - df_agg['date_dernier_impaye']).dt.days
+    df_agg = df_agg.drop(columns=['date_dernier_impaye'])
+    
+    cols_montants = ['montant_total_impayes', 'montant_moyen_impayes', 'montant_max_impayes']
+    df_agg[cols_montants] = df_agg[cols_montants].fillna(0)
+    
+    return df_agg
+
+
+##### Consommations ##########
+def generer_features_conso(df_input, date_ref, date_debut_s1, date_debut_s2):
+    df = df_input.copy()
+    date_reference = pd.to_datetime(date_ref)
+    d_s1 = pd.to_datetime(date_debut_s1)
+    d_s2 = pd.to_datetime(date_debut_s2)
+    
+    df['date_dt'] = pd.to_datetime(df['annee_mois_paiement'], format='%Y-%m')
+    df = df[(df['date_dt'] >= d_s1) & (df['date_dt'] < date_reference)]
+
+    mask_s1 = (df['date_dt'] >= d_s1) & (df['date_dt'] < d_s2)
+    mask_s2 = (df['date_dt'] >= d_s2)
+
+    df['frais_S1'] = np.where(mask_s1, df['frais_reels'], 0)
+    df['frais_S2'] = np.where(mask_s2, df['frais_reels'], 0)
+
+    features = df.groupby('client_code').agg(
+        total_frais_12m=('frais_reels', 'sum'),
+        total_rac_12m=('reste_a_charge', 'sum'),
+        sum_frais_s1=('frais_S1', 'sum'),
+        sum_frais_s2=('frais_S2', 'sum'),
+        derniere_date_activite=('date_dt', 'max'),
+        nb_mois_actifs=('annee_mois_paiement', 'nunique')
+    )
+
+    features['recence_mois'] = (date_reference.year - features['derniere_date_activite'].dt.year) * 12 + \
+                               (date_reference.month - features['derniere_date_activite'].dt.month)
+    features['tendance_evolution'] = (features['sum_frais_s2'] - features['sum_frais_s1']) / (features['sum_frais_s1'] + 1)
+    features['taux_rac'] = features['total_rac_12m'] / (features['total_frais_12m'] + 1)
+    
+    features = features.drop(columns=['derniere_date_activite']).reset_index()
+    return features
+
+
+## Reclamations #####
+def generer_features_reclamations(df_input, date_ref_str):
+    df = df_input.copy()
+    date_reference = pd.to_datetime(date_ref_str)
+    
+    date_cols = ['recla_date_reception', 'recla_date_cloture']
+    for col in date_cols:
+        df[col] = pd.to_datetime(df[col], errors='coerce')
+        
+    df = df[df['recla_date_reception'] < date_reference]
+
+    cond_clos = (df['recla_date_cloture'].notna()) & (df['recla_date_cloture'] <= date_reference)
+    df['est_clos_date_ref'] = np.where(cond_clos, 1, 0)
+
+    df['duree_traitement'] = np.where(
+        df['est_clos_date_ref'] == 1,
+        (df['recla_date_cloture'] - df['recla_date_reception']).dt.days,
+        (date_reference - df['recla_date_reception']).dt.days
+    )
+    df['duree_traitement'] = df['duree_traitement'].clip(lower=0)
+
+    df['is_sensible'] = df['recla_est_sensible'].astype(str).apply(lambda x: 1 if 'oui' in x.lower() else 0)
+    
+    gravite_map = {
+        'Gestion du contrat': 1, 'Souscription du contrat (hors prime)': 2,
+        'Prime / Cotisation': 3, 'Sinistre / Prise en charge': 4,
+        'Résiliation / Fin de contrat': 5
+    }
+    df['gravite_score'] = df['recla_motif_acpr'].map(gravite_map).fillna(3)
+    df.loc[df['is_sensible'] == 1, 'gravite_score'] += 2
+    
+    df['is_negative'] = df['recla_solution_trouvee'].astype(str).apply(lambda x: 1 if 'negative' in x.lower() else 0)
+
+    df['cnt_sinistre'] = (df['recla_motif_acpr'] == 'Sinistre / Prise en charge').astype(int)
+    df['cnt_resiliation'] = (df['recla_motif_acpr'] == 'Résiliation / Fin de contrat').astype(int)
+    df['cnt_en_cours'] = (df['est_clos_date_ref'] == 0).astype(int)
+
+    df_agg = df.groupby('client_code').agg(
+        nb_reclamations=('recla_date_reception', 'count'),
+        date_derniere_recla=('recla_date_reception', 'max'),
+        nb_sinistres=('cnt_sinistre', 'sum'),
+        nb_resili_demandes=('cnt_resiliation', 'sum'),
+        nb_sensibles=('is_sensible', 'sum'),
+        nb_reponses_negatives=('is_negative', 'sum'),
+        nb_en_cours=('cnt_en_cours', 'sum'),
+        gravite_max=('gravite_score', 'max'),
+        duree_traitement_moy=('duree_traitement', 'mean')
+    )
+
+    df_agg = df_agg.reset_index()
+    df_agg['jours_depuis_derniere_recla'] = (date_reference - df_agg['date_derniere_recla']).dt.days
+    df_agg = df_agg.drop(columns=['date_derniere_recla']).fillna(0)
+    
+    return df_agg
+
+
+###### Interactions ##########
+def generer_features_interactions(df_input, date_ref_str, set_name):
+    df = df_input.copy()
+    date_reference = pd.to_datetime(date_ref_str)
+    df['interaction_date'] = pd.to_datetime(df['interaction_date'])
+    
+    df = df[df['interaction_date'] < date_reference]
+
+    df['text_clean'] = df['interaction_texte_mail'].fillna('').str.lower()
+    df['text_clean'] = df['text_clean'].str.normalize('NFKD').str.encode('ascii', errors='ignore').str.decode('utf-8')
+
+    price_pattern = r'\b(?:cher|augmentation|tarif|prime|hausse|trop)\b'
+    comp_pattern = r'\b(?:devis|comparatif|ailleurs|concurrence|moins cher)\b'
+    depart_pattern = r'\b(?:resilier|resiliation|loi hamon|cloture|quitter|fin de contrat)\b'
+
+    df['has_price'] = df['text_clean'].str.contains(price_pattern, regex=True, na=False).astype(int)
+    df['has_competition'] = df['text_clean'].str.contains(comp_pattern, regex=True, na=False).astype(int)
+    df['has_departure'] = df['text_clean'].str.contains(depart_pattern, regex=True, na=False).astype(int)
+
+    date_3m = date_reference - pd.Timedelta(days=90)
+    df['is_recent_3m'] = (df['interaction_date'] >= date_3m).astype(int)
+
+    if not df['interaction_texte_mail'].isna().all():
+        unique_mails = df['interaction_texte_mail'].dropna().unique().tolist()
+        embed_path = f"{EMBED_DIR}/{set_name}_mail_to_embedding.pkl"
+        pca_path = f"{EMBED_DIR}/pca_model.pkl"
+        
+        if fs.exists(embed_path):
+            print(f"   -> Chargement des embeddings depuis S3 ({set_name})")
+            with fs.open(embed_path, 'rb') as f:
+                mail_to_embedding = pickle.load(f)
+        else:
+            print(f"   -> Calcul des embeddings pour {set_name} (Patientez...)")
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            model = SentenceTransformer('paraphrase-multilingual-MiniLM-L12-v2', device=device)
+            raw_embeddings = model.encode(unique_mails, show_progress_bar=True, batch_size=32)
+            mail_to_embedding = dict(zip(unique_mails, raw_embeddings))
+            with fs.open(embed_path, 'wb') as f:
+                pickle.dump(mail_to_embedding, f)
+                
+        embeddings_matrix = np.array([mail_to_embedding[mail] for mail in unique_mails])
+        
+        if set_name == 'train':
+            pca = PCA(n_components=5)
+            pca_results = pca.fit_transform(embeddings_matrix)
+            with fs.open(pca_path, 'wb') as f:
+                pickle.dump(pca, f)
+        else:
+            if fs.exists(pca_path):
+                with fs.open(pca_path, 'rb') as f:
+                    pca = pickle.load(f)
+                pca_results = pca.transform(embeddings_matrix)
+            else:
+                raise FileNotFoundError("Modèle PCA introuvable. Traitez le dataset 'train' en premier.")
+                
+        semantic_cols = [f'semantic_axis_{i+1}' for i in range(5)]
+        df_semantic = pd.DataFrame(pca_results, columns=semantic_cols)
+        df_semantic['interaction_texte_mail'] = unique_mails
+        
+        df = pd.merge(df, df_semantic, on='interaction_texte_mail', how='left')
+        for col in semantic_cols:
+            df[col] = df[col].fillna(0)
+    
+    agg_logic = {
+        'interaction_date': ['count', 'max', 'min'],
+        'is_recent_3m': ['sum'],
+        'has_price': ['sum'],
+        'has_competition': ['sum'],
+        'has_departure': ['sum'],
+        'interaction_est_transferee_service_reclamation': ['sum'],
+        'interaction_est_externalisee': [lambda x: (x == 0).sum()]
+    }
+    
+    semantic_cols = [c for c in df.columns if 'semantic_axis' in c]
+    for col in semantic_cols:
+        agg_logic[col] = ['mean', 'max', 'last']
+
+    df_agg = df.sort_values('interaction_date').groupby('client_code').agg(agg_logic)
+    df_agg.columns = [f"{col}_{stat}" if isinstance(stat, str) and stat != '<lambda>' else col for col, stat in df_agg.columns]
+    df_agg = df_agg.reset_index()
+
+    rename_map = {
+        'interaction_date_count': 'interaction_total_volume',
+        'interaction_date_max': 'interaction_last_date',
+        'interaction_date_min': 'interaction_first_date',
+        'is_recent_3m_sum': 'interaction_volume_3m',
+        'interaction_est_transferee_service_reclamation_sum': 'interaction_complaints',
+        'interaction_est_externalisee': 'interaction_internal'
+    }
+    df_agg = df_agg.rename(columns=rename_map)
+
+    df_agg['interaction_recency_days'] = (date_reference - df_agg['interaction_last_date']).dt.days
+    df_agg['interaction_tenure_days'] = (date_reference - df_agg['interaction_first_date']).dt.days
+    intervals = np.maximum(df_agg['interaction_total_volume'] - 1, 1)
+    df_agg['interaction_avg_days_between'] = (df_agg['interaction_tenure_days'] - df_agg['interaction_recency_days']) / intervals
+
+    total_vol = df_agg['interaction_total_volume']
+    df_agg['interaction_rate_complaints'] = df_agg['interaction_complaints'] / total_vol
+    df_agg['interaction_rate_internal'] = df_agg['interaction_internal'] / total_vol
+    df_agg['interaction_velocity_ratio'] = df_agg['interaction_volume_3m'] / total_vol
+    df_agg['interaction_comparison_flag'] = (df_agg['has_competition_sum'] > 0).astype(int)
+
+    return df_agg.drop(columns=['interaction_last_date', 'interaction_first_date'])
+
+
+###### PORTEFEUILLE ##########
+
+class SegmentationGarantie:
+    """
+    Classe pour créer des segments de garantie basés sur la prime moyenne.
+    Elle est 'fit' sur le train pour éviter le data leakage, puis appliquée sur les autres sets.
+    """
+    def __init__(self, labels=('Eco','Standard','Confort','Premium')):
+        self.labels = labels
+        self.mapping_ = None
+
+    def fit(self, df):
+        garanties_stats = (
+            df.groupby('client_garantie_base')
+              .agg(prime_moy=('client_cotisations_annualisees_n', 'mean'))
+              .sort_values('prime_moy')
+        )
+        garanties_stats['seg_garantie'] = pd.qcut(
+            garanties_stats['prime_moy'],
+            q=4,
+            labels=self.labels,
+            duplicates='drop'
+        )
+        self.mapping_ = garanties_stats[['seg_garantie']]
+        return self
+
+    def transform(self, df):
+        df = df.merge(
+            self.mapping_,
+            left_on='client_garantie_base',
+            right_index=True,
+            how='left'
+        )
+        return df
+
+def generer_features_portefeuille(df_input, date_ref_str):
+    """
+    Génère les features d'enrichissement de la table Portefeuille
+    (Ancienneté, ratios financiers, instabilité courtiers)
+    """
+    df = df_input.copy()
+    date_reference = pd.to_datetime(date_ref_str)
+    
+    # 1. Conversion des dates
+    df["client_date_debut_effet_garantie"] = pd.to_datetime(
+        df["client_date_debut_effet_garantie"], 
+        errors="coerce"
+    )
+    
+    # 2. Calcul de l'ancienneté (en jours) et extraction du mois
+    df['anciennete_jours'] = (date_reference - df["client_date_debut_effet_garantie"]).dt.days
+    df["mois_anniversaire"] = df["client_date_debut_effet_garantie"].dt.month
+
+    # 3. Variations Cotisations
+    df["variation_n_vs_n_1"] = df["client_cotisations_annualisees_n"] - df["client_cotisations_annualisees_n_moins1"]
+    df["variation_n_vs_n_2"] = df["client_cotisations_annualisees_n"] - df["client_cotisations_annualisees_n_moins2"]
+    
+    df["ratio_n_sur_n_1"] = df["client_cotisations_annualisees_n"] / df["client_cotisations_annualisees_n_moins1"]
+    df["ratio_n_sur_n_1"] = df["ratio_n_sur_n_1"].replace([np.inf, -np.inf], np.nan)
+
+    # 4. Dynamique Courtier (Radiations et Affaires)
+    df["delta_radiations_courtier"] = df["courtier_nb_radiations_n_moins1"] - df["courtier_nb_radiations_n_moins2"]
+    
+    df["ratio_radiations_affaires_n_1"] = df["courtier_nb_radiations_n_moins1"] / df["courtier_nb_affaires_n_moins1"]
+    df["ratio_radiations_affaires_n_1"] = df["ratio_radiations_affaires_n_1"].replace([np.inf, -np.inf], np.nan)
+    
+    # 5. Instabilité Courtier
+    df["changement_courtier"] = df["courtier_code_avant_changement_12_mois"].notna().astype(int)
+
+    # Nettoyage Code Département (Utile pour jointures Open Data)
+    if 'client_departement' in df.columns:
+        df["client_departement"] = df["client_departement"].astype(str).str.zfill(2)
+
+    return df
+
+
+##### Application de la Pipeline #############
+
+# Instance du segmenteur de garantie (à "fit" uniquement sur train)
+seg_garantie = SegmentationGarantie()
+
+for set_name in ['train', 'val', 'eval']:
+    
+    df_conso = datasets[set_name].get('consommations')
+    df_impaye = datasets[set_name].get('impayes')
+    df_recla = datasets[set_name].get('reclamations')
+    df_inter = datasets[set_name].get('interactions')
+    df_portefeuille = datasets[set_name].get('portefeuille')
+    
+    # On définit la date de référence selon le set (2023 pour train, 2024 pour val/eval)
+    date_ref = '2023-12-01' if set_name == 'train' else '2024-12-01'
+    date_s1 = '2022-12-01' if set_name == 'train' else '2023-12-01'
+    date_s2 = '2023-06-01' if set_name == 'train' else '2024-06-01'
+    
+    print(f"Création des features pour {set_name} (Ref: {date_ref})...")
+    
+    # Portefeuille
+    if df_portefeuille is not None:
+        feat_portefeuille = generer_features_portefeuille(df_portefeuille, date_ref)
+        
+        # Application de la segmentation (Fit UNIQUEMENT sur Train)
+        if set_name == 'train':
+            seg_garantie.fit(feat_portefeuille)
+        feat_portefeuille = seg_garantie.transform(feat_portefeuille)
+        
+        # Sauvegarde
+        with fs.open(f"{OUTPUT_DIR}/{set_name}_portefeuille_traitees.csv", "wb") as f_out:
+            feat_portefeuille.to_csv(f_out, sep=";", index=False)
+        datasets[set_name]['features_portefeuille'] = feat_portefeuille
+
+    # Consommations
+    if df_conso is not None:
+        feat_conso = generer_features_conso(df_conso, date_ref, date_s1, date_s2)
+        with fs.open(f"{OUTPUT_DIR}/{set_name}_consommations_traitees.csv", "wb") as f_out:
+            feat_conso.to_csv(f_out, sep=";", index=False)
+        datasets[set_name]['features_conso'] = feat_conso
+
+    # Impayés
+    if df_impaye is not None:
+        feat_impayes = generer_features_impayes(df_impaye, date_ref)
+        with fs.open(f"{OUTPUT_DIR}/{set_name}_impayes_traitees.csv", "wb") as f_out:
+            feat_impayes.to_csv(f_out, sep=";", index=False)
+        datasets[set_name]['features_impayes'] = feat_impayes
+
+    # Réclamations
+    if df_recla is not None:
+        feat_recla = generer_features_reclamations(df_recla, date_ref)
+        with fs.open(f"{OUTPUT_DIR}/{set_name}_reclamations_traitees.csv", "wb") as f_out:
+            feat_recla.to_csv(f_out, sep=";", index=False)
+        datasets[set_name]['features_recla'] = feat_recla
+
+    # Interactions
+    if df_inter is not None:
+        feat_inter = generer_features_interactions(df_inter, date_ref, set_name)
+        with fs.open(f"{OUTPUT_DIR}/{set_name}_interactions_traitees.csv", "wb") as f_out:
+            feat_inter.to_csv(f_out, sep=";", index=False)
+        datasets[set_name]['features_interactions'] = feat_inter
+
+print("Traitement terminé pour tous les sets.")
+
+
+
+--- Fin du Fichier : Data-challenge-Alptis/data_processing.py ---
+
+========================================
+
+--- Fichier : Data-challenge-Alptis/dumps/script1.py (Python) ---
+import pandas as pd
+import numpy as np
+import s3fs
+import os
+import pickle
+import torch
+import warnings
+from sentence_transformers import SentenceTransformer
+from sklearn.decomposition import PCA
+
+# Ignorer les warnings de pandas
+warnings.filterwarnings('ignore')
+
+S3_ENDPOINT_URL = "https://" + os.environ["AWS_S3_ENDPOINT"]
+fs = s3fs.S3FileSystem(client_kwargs={'endpoint_url': S3_ENDPOINT_URL})
+
+# Chargement des données
+BUCKET_train = "s3://projet-bdc-data/alptis/training"
+BUCKET_val   = "s3://projet-bdc-data/alptis/validation"
+BUCKET_eval  = "s3://projet-bdc-data/alptis/evaluation"
+OUTPUT_DIR   = "s3://projet-bdc-alptis-g1/data/processed"
+EMBED_DIR    = "s3://projet-bdc-alptis-g1/data/embeddings"
+
+# Configuration des chemins et des suffixes
+config_sets = {
+    'train': {
+        'bucket': BUCKET_train, 
+        'prefix': 'apprentissage', 
+        'date': '2023_11'
+    },
+    'val': {
+        'bucket': BUCKET_val,   
+        'prefix': 'validation',    
+        'date': '2024_11'
+    },
+    'eval': {
+        'bucket': BUCKET_eval,  
+        'prefix': 'evaluation',    
+        'date': '2024_11'
+    }
+}
+
+categories = ['consommations', 'impayes', 'reclamations', 'interactions', 'portefeuille']
+datasets = {}
+
+print("Début du chargement des fichiers...")
+
+for set_name, conf in config_sets.items():
+    datasets[set_name] = {} 
+    
+    for cat in categories:
+        file_name = f"{conf['prefix']}_{cat}_{conf['date']}.csv"
+        full_path = f"{conf['bucket']}/{file_name}"
+        
+        try:
+            print(f"Chargement de {set_name} - {cat} ...")
+            
+            with fs.open(full_path, mode="rb") as file_in:
+                # low_memory=False pour éviter le DtypeWarning sur la base portefeuille (mix de str/int)
+                datasets[set_name][cat] = pd.read_csv(file_in, sep=";", low_memory=False)
+                
+        except FileNotFoundError:
+            print(f"ATTENTION : Le fichier {full_path} n'existe pas.")
+        except Exception as e:
+            print(f"Erreur lors du chargement de {full_path} : {e}")
+
+print("\n--- Chargement terminé ! ---")
+
+
+###### IMPAYES ##########
+def generer_features_impayes(df_input, date_ref_str):
+    df = df_input.copy()
+    date_reference = pd.to_datetime(date_ref_str)
+    
+    date_cols = ['impaye_date_debut_action', 'impaye_date_fin_action']
+    for col in date_cols:
+        df[col] = pd.to_datetime(df[col], errors='coerce')
+        
+    df = df[df['impaye_date_debut_action'] < date_reference]
+
+    gravite_map = {
+        '1er Impayé': 1, '2ème Impayé': 2, '1ere lettre de relance': 3,
+        'Mise en demeure': 4, 'Suspension de garanties': 5,
+        'Annonce du contentieux': 6, 'En recouvrement': 7
+    }
+    df['gravite_score'] = df['impaye_type_action'].map(gravite_map).fillna(0)
+
+    cond_pas_fini = df['impaye_date_fin_action'].isna()
+    cond_fini_plus_tard = df['impaye_date_fin_action'] > date_reference
+    df['impaye_actif'] = np.where(cond_pas_fini | cond_fini_plus_tard, 1, 0)
+
+    df_agg = df.groupby('client_code').agg({
+        'impaye_numero_dossier': 'count',             
+        'impaye_montant_cotisation_impayee': ['sum', 'mean', 'max'], 
+        'impaye_date_debut_action': 'max',            
+        'gravite_score': 'max',                       
+        'impaye_actif': 'max'                         
+    })
+
+    df_agg.columns = [
+        'nb_impayes_historique', 'montant_total_impayes', 'montant_moyen_impayes', 
+        'montant_max_impayes', 'date_dernier_impaye', 'gravite_max_atteinte',
+        'est_en_impaye_actuellement'
+    ]
+    df_agg = df_agg.reset_index()
+
+    df_agg['jours_depuis_dernier_impaye'] = (date_reference - df_agg['date_dernier_impaye']).dt.days
+    df_agg = df_agg.drop(columns=['date_dernier_impaye'])
+    
+    cols_montants = ['montant_total_impayes', 'montant_moyen_impayes', 'montant_max_impayes']
+    df_agg[cols_montants] = df_agg[cols_montants].fillna(0)
+    
+    return df_agg
+
+
+##### Consommations ##########
+def generer_features_conso(df_input, date_ref, date_debut_s1, date_debut_s2):
+    df = df_input.copy()
+    date_reference = pd.to_datetime(date_ref)
+    d_s1 = pd.to_datetime(date_debut_s1)
+    d_s2 = pd.to_datetime(date_debut_s2)
+    
+    df['date_dt'] = pd.to_datetime(df['annee_mois_paiement'], format='%Y-%m')
+    df = df[(df['date_dt'] >= d_s1) & (df['date_dt'] < date_reference)]
+
+    mask_s1 = (df['date_dt'] >= d_s1) & (df['date_dt'] < d_s2)
+    mask_s2 = (df['date_dt'] >= d_s2)
+
+    df['frais_S1'] = np.where(mask_s1, df['frais_reels'], 0)
+    df['frais_S2'] = np.where(mask_s2, df['frais_reels'], 0)
+
+    features = df.groupby('client_code').agg(
+        total_frais_12m=('frais_reels', 'sum'),
+        total_rac_12m=('reste_a_charge', 'sum'),
+        sum_frais_s1=('frais_S1', 'sum'),
+        sum_frais_s2=('frais_S2', 'sum'),
+        derniere_date_activite=('date_dt', 'max'),
+        nb_mois_actifs=('annee_mois_paiement', 'nunique')
+    )
+
+    features['recence_mois'] = (date_reference.year - features['derniere_date_activite'].dt.year) * 12 + \
+                               (date_reference.month - features['derniere_date_activite'].dt.month)
+    features['tendance_evolution'] = (features['sum_frais_s2'] - features['sum_frais_s1']) / (features['sum_frais_s1'] + 1)
+    features['taux_rac'] = features['total_rac_12m'] / (features['total_frais_12m'] + 1)
+    
+    features = features.drop(columns=['derniere_date_activite']).reset_index()
+    return features
+
+
+## Reclamations #####
+def generer_features_reclamations(df_input, date_ref_str):
+    df = df_input.copy()
+    date_reference = pd.to_datetime(date_ref_str)
+    
+    date_cols = ['recla_date_reception', 'recla_date_cloture']
+    for col in date_cols:
+        df[col] = pd.to_datetime(df[col], errors='coerce')
+        
+    df = df[df['recla_date_reception'] < date_reference]
+
+    cond_clos = (df['recla_date_cloture'].notna()) & (df['recla_date_cloture'] <= date_reference)
+    df['est_clos_date_ref'] = np.where(cond_clos, 1, 0)
+
+    df['duree_traitement'] = np.where(
+        df['est_clos_date_ref'] == 1,
+        (df['recla_date_cloture'] - df['recla_date_reception']).dt.days,
+        (date_reference - df['recla_date_reception']).dt.days
+    )
+    df['duree_traitement'] = df['duree_traitement'].clip(lower=0)
+
+    df['is_sensible'] = df['recla_est_sensible'].astype(str).apply(lambda x: 1 if 'oui' in x.lower() else 0)
+    
+    gravite_map = {
+        'Gestion du contrat': 1, 'Souscription du contrat (hors prime)': 2,
+        'Prime / Cotisation': 3, 'Sinistre / Prise en charge': 4,
+        'Résiliation / Fin de contrat': 5
+    }
+    df['gravite_score'] = df['recla_motif_acpr'].map(gravite_map).fillna(3)
+    df.loc[df['is_sensible'] == 1, 'gravite_score'] += 2
+    
+    df['is_negative'] = df['recla_solution_trouvee'].astype(str).apply(lambda x: 1 if 'negative' in x.lower() else 0)
+
+    df['cnt_sinistre'] = (df['recla_motif_acpr'] == 'Sinistre / Prise en charge').astype(int)
+    df['cnt_resiliation'] = (df['recla_motif_acpr'] == 'Résiliation / Fin de contrat').astype(int)
+    df['cnt_en_cours'] = (df['est_clos_date_ref'] == 0).astype(int)
+
+    df_agg = df.groupby('client_code').agg(
+        nb_reclamations=('recla_date_reception', 'count'),
+        date_derniere_recla=('recla_date_reception', 'max'),
+        nb_sinistres=('cnt_sinistre', 'sum'),
+        nb_resili_demandes=('cnt_resiliation', 'sum'),
+        nb_sensibles=('is_sensible', 'sum'),
+        nb_reponses_negatives=('is_negative', 'sum'),
+        nb_en_cours=('cnt_en_cours', 'sum'),
+        gravite_max=('gravite_score', 'max'),
+        duree_traitement_moy=('duree_traitement', 'mean')
+    )
+
+    df_agg = df_agg.reset_index()
+    df_agg['jours_depuis_derniere_recla'] = (date_reference - df_agg['date_derniere_recla']).dt.days
+    df_agg = df_agg.drop(columns=['date_derniere_recla']).fillna(0)
+    
+    return df_agg
+
+
+###### Interactions ##########
+def generer_features_interactions(df_input, date_ref_str, set_name):
+    df = df_input.copy()
+    date_reference = pd.to_datetime(date_ref_str)
+    df['interaction_date'] = pd.to_datetime(df['interaction_date'])
+    
+    df = df[df['interaction_date'] < date_reference]
+
+    df['text_clean'] = df['interaction_texte_mail'].fillna('').str.lower()
+    df['text_clean'] = df['text_clean'].str.normalize('NFKD').str.encode('ascii', errors='ignore').str.decode('utf-8')
+
+    price_pattern = r'\b(?:cher|augmentation|tarif|prime|hausse|trop)\b'
+    comp_pattern = r'\b(?:devis|comparatif|ailleurs|concurrence|moins cher)\b'
+    depart_pattern = r'\b(?:resilier|resiliation|loi hamon|cloture|quitter|fin de contrat)\b'
+
+    df['has_price'] = df['text_clean'].str.contains(price_pattern, regex=True, na=False).astype(int)
+    df['has_competition'] = df['text_clean'].str.contains(comp_pattern, regex=True, na=False).astype(int)
+    df['has_departure'] = df['text_clean'].str.contains(depart_pattern, regex=True, na=False).astype(int)
+
+    date_3m = date_reference - pd.Timedelta(days=90)
+    df['is_recent_3m'] = (df['interaction_date'] >= date_3m).astype(int)
+
+    if not df['interaction_texte_mail'].isna().all():
+        unique_mails = df['interaction_texte_mail'].dropna().unique().tolist()
+        embed_path = f"{EMBED_DIR}/{set_name}_mail_to_embedding.pkl"
+        pca_path = f"{EMBED_DIR}/pca_model.pkl"
+        
+        if fs.exists(embed_path):
+            print(f"   -> Chargement des embeddings depuis S3 ({set_name})")
+            with fs.open(embed_path, 'rb') as f:
+                mail_to_embedding = pickle.load(f)
+        else:
+            print(f"   -> Calcul des embeddings pour {set_name} (Patientez...)")
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            model = SentenceTransformer('paraphrase-multilingual-MiniLM-L12-v2', device=device)
+            raw_embeddings = model.encode(unique_mails, show_progress_bar=True, batch_size=32)
+            mail_to_embedding = dict(zip(unique_mails, raw_embeddings))
+            with fs.open(embed_path, 'wb') as f:
+                pickle.dump(mail_to_embedding, f)
+                
+        embeddings_matrix = np.array([mail_to_embedding[mail] for mail in unique_mails])
+        
+        if set_name == 'train':
+            pca = PCA(n_components=5)
+            pca_results = pca.fit_transform(embeddings_matrix)
+            with fs.open(pca_path, 'wb') as f:
+                pickle.dump(pca, f)
+        else:
+            if fs.exists(pca_path):
+                with fs.open(pca_path, 'rb') as f:
+                    pca = pickle.load(f)
+                pca_results = pca.transform(embeddings_matrix)
+            else:
+                raise FileNotFoundError("Modèle PCA introuvable. Traitez le dataset 'train' en premier.")
+                
+        semantic_cols = [f'semantic_axis_{i+1}' for i in range(5)]
+        df_semantic = pd.DataFrame(pca_results, columns=semantic_cols)
+        df_semantic['interaction_texte_mail'] = unique_mails
+        
+        df = pd.merge(df, df_semantic, on='interaction_texte_mail', how='left')
+        for col in semantic_cols:
+            df[col] = df[col].fillna(0)
+    
+    agg_logic = {
+        'interaction_date': ['count', 'max', 'min'],
+        'is_recent_3m': ['sum'],
+        'has_price': ['sum'],
+        'has_competition': ['sum'],
+        'has_departure': ['sum'],
+        'interaction_est_transferee_service_reclamation': ['sum'],
+        'interaction_est_externalisee': [lambda x: (x == 0).sum()]
+    }
+    
+    semantic_cols = [c for c in df.columns if 'semantic_axis' in c]
+    for col in semantic_cols:
+        agg_logic[col] = ['mean', 'max', 'last']
+
+    df_agg = df.sort_values('interaction_date').groupby('client_code').agg(agg_logic)
+    df_agg.columns = [f"{col}_{stat}" if isinstance(stat, str) and stat != '<lambda>' else col for col, stat in df_agg.columns]
+    df_agg = df_agg.reset_index()
+
+    rename_map = {
+        'interaction_date_count': 'interaction_total_volume',
+        'interaction_date_max': 'interaction_last_date',
+        'interaction_date_min': 'interaction_first_date',
+        'is_recent_3m_sum': 'interaction_volume_3m',
+        'interaction_est_transferee_service_reclamation_sum': 'interaction_complaints',
+        'interaction_est_externalisee': 'interaction_internal'
+    }
+    df_agg = df_agg.rename(columns=rename_map)
+
+    df_agg['interaction_recency_days'] = (date_reference - df_agg['interaction_last_date']).dt.days
+    df_agg['interaction_tenure_days'] = (date_reference - df_agg['interaction_first_date']).dt.days
+    intervals = np.maximum(df_agg['interaction_total_volume'] - 1, 1)
+    df_agg['interaction_avg_days_between'] = (df_agg['interaction_tenure_days'] - df_agg['interaction_recency_days']) / intervals
+
+    total_vol = df_agg['interaction_total_volume']
+    df_agg['interaction_rate_complaints'] = df_agg['interaction_complaints'] / total_vol
+    df_agg['interaction_rate_internal'] = df_agg['interaction_internal'] / total_vol
+    df_agg['interaction_velocity_ratio'] = df_agg['interaction_volume_3m'] / total_vol
+    df_agg['interaction_comparison_flag'] = (df_agg['has_competition_sum'] > 0).astype(int)
+
+    return df_agg.drop(columns=['interaction_last_date', 'interaction_first_date'])
+
+
+###### PORTEFEUILLE ##########
+
+class SegmentationGarantie:
+    """
+    Classe pour créer des segments de garantie basés sur la prime moyenne.
+    Elle est 'fit' sur le train pour éviter le data leakage, puis appliquée sur les autres sets.
+    """
+    def __init__(self, labels=('Eco','Standard','Confort','Premium')):
+        self.labels = labels
+        self.mapping_ = None
+
+    def fit(self, df):
+        garanties_stats = (
+            df.groupby('client_garantie_base')
+              .agg(prime_moy=('client_cotisations_annualisees_n', 'mean'))
+              .sort_values('prime_moy')
+        )
+        garanties_stats['seg_garantie'] = pd.qcut(
+            garanties_stats['prime_moy'],
+            q=4,
+            labels=self.labels,
+            duplicates='drop'
+        )
+        self.mapping_ = garanties_stats[['seg_garantie']]
+        return self
+
+    def transform(self, df):
+        df = df.merge(
+            self.mapping_,
+            left_on='client_garantie_base',
+            right_index=True,
+            how='left'
+        )
+        return df
+
+def generer_features_portefeuille(df_input, date_ref_str):
+    """
+    Génère les features d'enrichissement de la table Portefeuille
+    (Ancienneté, ratios financiers, instabilité courtiers)
+    """
+    df = df_input.copy()
+    date_reference = pd.to_datetime(date_ref_str)
+    
+    # 1. Conversion des dates
+    df["client_date_debut_effet_garantie"] = pd.to_datetime(
+        df["client_date_debut_effet_garantie"], 
+        errors="coerce"
+    )
+    
+    # 2. Calcul de l'ancienneté (en jours) et extraction du mois
+    df['anciennete_jours'] = (date_reference - df["client_date_debut_effet_garantie"]).dt.days
+    df["mois_anniversaire"] = df["client_date_debut_effet_garantie"].dt.month
+
+    # 3. Variations Cotisations
+    df["variation_n_vs_n_1"] = df["client_cotisations_annualisees_n"] - df["client_cotisations_annualisees_n_moins1"]
+    df["variation_n_vs_n_2"] = df["client_cotisations_annualisees_n"] - df["client_cotisations_annualisees_n_moins2"]
+    
+    df["ratio_n_sur_n_1"] = df["client_cotisations_annualisees_n"] / df["client_cotisations_annualisees_n_moins1"]
+    df["ratio_n_sur_n_1"] = df["ratio_n_sur_n_1"].replace([np.inf, -np.inf], np.nan)
+
+    # 4. Dynamique Courtier (Radiations et Affaires)
+    df["delta_radiations_courtier"] = df["courtier_nb_radiations_n_moins1"] - df["courtier_nb_radiations_n_moins2"]
+    
+    df["ratio_radiations_affaires_n_1"] = df["courtier_nb_radiations_n_moins1"] / df["courtier_nb_affaires_n_moins1"]
+    df["ratio_radiations_affaires_n_1"] = df["ratio_radiations_affaires_n_1"].replace([np.inf, -np.inf], np.nan)
+    
+    # 5. Instabilité Courtier
+    df["changement_courtier"] = df["courtier_code_avant_changement_12_mois"].notna().astype(int)
+
+    # Nettoyage Code Département (Utile pour jointures Open Data)
+    if 'client_departement' in df.columns:
+        df["client_departement"] = df["client_departement"].astype(str).str.zfill(2)
+
+    return df
+
+
+##### Application de la Pipeline #############
+
+# Instance du segmenteur de garantie (à "fit" uniquement sur train)
+seg_garantie = SegmentationGarantie()
+
+for set_name in ['train', 'val', 'eval']:
+    
+    df_conso = datasets[set_name].get('consommations')
+    df_impaye = datasets[set_name].get('impayes')
+    df_recla = datasets[set_name].get('reclamations')
+    df_inter = datasets[set_name].get('interactions')
+    df_portefeuille = datasets[set_name].get('portefeuille')
+    
+    # On définit la date de référence selon le set (2023 pour train, 2024 pour val/eval)
+    date_ref = '2023-12-01' if set_name == 'train' else '2024-12-01'
+    date_s1 = '2022-12-01' if set_name == 'train' else '2023-12-01'
+    date_s2 = '2023-06-01' if set_name == 'train' else '2024-06-01'
+    
+    print(f"Création des features pour {set_name} (Ref: {date_ref})...")
+    
+    # Portefeuille
+    if df_portefeuille is not None:
+        feat_portefeuille = generer_features_portefeuille(df_portefeuille, date_ref)
+        
+        # Application de la segmentation (Fit UNIQUEMENT sur Train)
+        if set_name == 'train':
+            seg_garantie.fit(feat_portefeuille)
+        feat_portefeuille = seg_garantie.transform(feat_portefeuille)
+        
+        # Sauvegarde
+        with fs.open(f"{OUTPUT_DIR}/{set_name}_portefeuille_traitees.csv", "wb") as f_out:
+            feat_portefeuille.to_csv(f_out, sep=";", index=False)
+        datasets[set_name]['features_portefeuille'] = feat_portefeuille
+
+    # Consommations
+    if df_conso is not None:
+        feat_conso = generer_features_conso(df_conso, date_ref, date_s1, date_s2)
+        with fs.open(f"{OUTPUT_DIR}/{set_name}_consommations_traitees.csv", "wb") as f_out:
+            feat_conso.to_csv(f_out, sep=";", index=False)
+        datasets[set_name]['features_conso'] = feat_conso
+
+    # Impayés
+    if df_impaye is not None:
+        feat_impayes = generer_features_impayes(df_impaye, date_ref)
+        with fs.open(f"{OUTPUT_DIR}/{set_name}_impayes_traitees.csv", "wb") as f_out:
+            feat_impayes.to_csv(f_out, sep=";", index=False)
+        datasets[set_name]['features_impayes'] = feat_impayes
+
+    # Réclamations
+    if df_recla is not None:
+        feat_recla = generer_features_reclamations(df_recla, date_ref)
+        with fs.open(f"{OUTPUT_DIR}/{set_name}_reclamations_traitees.csv", "wb") as f_out:
+            feat_recla.to_csv(f_out, sep=";", index=False)
+        datasets[set_name]['features_recla'] = feat_recla
+
+    # Interactions
+    if df_inter is not None:
+        feat_inter = generer_features_interactions(df_inter, date_ref, set_name)
+        with fs.open(f"{OUTPUT_DIR}/{set_name}_interactions_traitees.csv", "wb") as f_out:
+            feat_inter.to_csv(f_out, sep=";", index=False)
+        datasets[set_name]['features_interactions'] = feat_inter
+
+print("Traitement terminé pour tous les sets.")
+
+
+
+--- Fin du Fichier : Data-challenge-Alptis/dumps/script1.py ---
+
+========================================
+
+--- Fichier : Data-challenge-Alptis/dumps/script2.py (Python) ---
+import pandas as pd
+import numpy as np
+import s3fs
+import os
+from catboost import CatBoostClassifier, Pool, cv
+from sklearn.metrics import roc_auc_score, classification_report, confusion_matrix
+
+S3_ENDPOINT_URL = "https://" + os.environ["AWS_S3_ENDPOINT"]
+fs = s3fs.S3FileSystem(client_kwargs={'endpoint_url': S3_ENDPOINT_URL})
+path_base = "s3://projet-bdc-alptis-g1/data/processed/"
+
+# ==========================================
+# 1. FONCTION DE CHARGEMENT ET JOINTURE
+# ==========================================
+def load_and_merge(set_name):
+    """Charge les 5 fichiers d'un set et les fusionne sur le client_code"""
+    print(f"Chargement et jointure du set : {set_name}...")
+    
+    df_portefeuille = pd.read_csv(f"{path_base}{set_name}_portefeuille_traitees.csv", sep=";", low_memory=False)
+    
+    # Left joins successifs
+    df_final = df_portefeuille.copy()
+    
+    for cat in ['consommations', 'reclamations', 'impayes', 'interactions']:
+        try:
+            df_cat = pd.read_csv(f"{path_base}{set_name}_{cat}_traitees.csv", sep=";")
+            df_final = df_final.merge(df_cat, on='client_code', how='left')
+        except FileNotFoundError:
+            print(f"  -> Attention: Fichier {cat} introuvable pour {set_name}.")
+            
+    return df_final
+
+df_train = load_and_merge('train')
+df_val = load_and_merge('val')
+# df_eval = load_and_merge('eval') # A utiliser plus tard pour les soumissions
+
+# ==========================================
+# 2. PREPARATION DES DONNEES
+# ==========================================
+target = 'target_resiliation_6mois'
+
+# On trouve les colonnes communes (au cas où il y ait des différences)
+common_features = list(set(df_train.columns) & set(df_val.columns) - {target, 'client_code'})
+
+X_train = df_train[common_features].copy()
+y_train = df_train[target]
+
+X_val = df_val[common_features].copy()
+y_val = df_val[target]
+
+# CORRECTION : Gestion des dates et catégorielles
+# 1. On supprime les colonnes dates brutes (CatBoost ne les gère pas et on a déjà extrait l'ancienneté)
+datetime_cols = [col for col in X_train.columns if 'date' in col.lower() and X_train[col].dtype == 'object']
+X_train = X_train.drop(columns=datetime_cols, errors='ignore')
+X_val = X_val.drop(columns=datetime_cols, errors='ignore')
+
+# 2. Identification des variables catégorielles (strings) pour CatBoost nativement
+# On remplace les NaN par "Manquant" car CatBoost exige des strings complets
+cat_features = X_train.select_dtypes(include=['object', 'category']).columns.tolist()
+
+for col in cat_features:
+    X_train[col] = X_train[col].fillna('Manquant').astype(str)
+    X_val[col] = X_val[col].fillna('Manquant').astype(str)
+
+# ==========================================
+# 3. ENTRAÎNEMENT DU MODELE CATBOOST
+# ==========================================
+print("\n=== Préparation de CatBoost ===")
+pool_train = Pool(data=X_train, label=y_train, cat_features=cat_features)
+
+params = {
+    "iterations": 4000,
+    "learning_rate": 0.1,
+    "depth": 6,
+    "auto_class_weights": "Balanced",
+    "loss_function": "Logloss",
+    "eval_metric": "AUC",
+    "random_seed": 42,
+    "verbose": 0
+}
+
+print("=== Lancement de la Cross-Validation CatBoost (Recherche du meilleur itérateur) ===")
+# La CV interne de CatBoost permet de trouver à quel moment arrêter l'apprentissage (early stopping)
+cv_results = cv(
+    pool=pool_train,
+    params=params,
+    fold_count=5,
+    shuffle=True,
+    stratified=True,
+    early_stopping_rounds=200,
+    plot=False # Mis à false pour exécution script pur
+)
+
+best_iter = int(cv_results["test-AUC-mean"].idxmax())
+best_auc_cv = cv_results["test-AUC-mean"].max()
+
+print(f"Meilleure itération trouvée : {best_iter}")
+print(f"AUC moyen (CV 5-folds) : {best_auc_cv:.4f}")
+
+# Réentraînement sur TOUT le train avec le nombre optimal d'itérations
+print(f"\n=== Réentraînement sur X_train complet ({best_iter} itérations) ===")
+best_params = {**params, "iterations": best_iter}
+final_model = CatBoostClassifier(**best_params)
+
+final_model.fit(
+    X_train, y_train,
+    cat_features=cat_features,
+    verbose=100
+)
+
+# ==========================================
+# 4. EVALUATION SUR LE JEU DE VALIDATION
+# ==========================================
+print("\n=== Évaluation sur le jeu de validation (X_val) ===")
+y_val_proba = final_model.predict_proba(X_val)[:, 1]
+y_val_pred = final_model.predict(X_val)
+
+auc_val = roc_auc_score(y_val, y_val_proba)
+print(f"AUC Validation : {auc_val:.4f}\n")
+
+print("=== Classification Report ===")
+print(classification_report(y_val, y_val_pred, target_names=["Non-résiliant", "Résiliant"]))
+
+
+# ==========================================
+# RESULTATS ATTENDUS (Tirés du PDF)
+# ==========================================
+"""
+D'après le notebook de l'étudiant, voici les métriques auxquelles vous devez vous attendre approximativement :
+
+1. Tailles des datasets initiaux :
+   - Impayés : ~7 167 lignes
+   - Réclamations : ~7 393 lignes
+   - Consommations : ~120 907 lignes
+   - Portefeuille (Train) : 132 576 lignes
+
+2. Corrélations avec le churn (Top variables) :
+   - courtier_code_avant_changement_12_mois : ~0.21
+   - courtier_est_escompte : ~0.16
+   - nb_decomptes_pharmacie : ~0.10
+   - anciennete_jours : ~ -0.10
+   (Note: Les features sémantiques et d'impayés ont un pouvoir prédictif intéressant mais plus faible).
+
+3. CatBoost avec Cross-Validation Aléatoire (La bonne méthode) :
+   - Early stopping atteint vers : 267 itérations
+   - AUC moyen en CV sur le Train : ~0.8015
+   - AUC sur le jeu de Validation (X_val) : ~0.7360
+
+4. Classification Report sur X_val (Seuil 0.5) :
+                precision    recall  f1-score   support
+Non-résiliant       0.93      0.89      0.91     34 549
+    Résiliant       0.28      0.36      0.31      3 900
+     accuracy                           0.84     38 449
+
+5. À propos de la "CV Temporelle" du PDF :
+   L'étudiant annonce un AUC de 0.7666 avec cette méthode. 
+   ATTENTION : Ce chiffre est mathématiquement invalide (overfitting de sélection). 
+   Le vrai AUC généralisable de ce modèle tourne bien autour de 0.73 - 0.74 comme le montre la CV standard.
+"""
+--- Fin du Fichier : Data-challenge-Alptis/dumps/script2.py ---
+
+========================================
+
+--- Fichier : Data-challenge-Alptis/main.py (Python) ---
+from src.pipeline.orchestrator import ChurnDataPipeline
+
+if __name__ == "__main__":
+    pipeline = ChurnDataPipeline()
+    pipeline.run()
+--- Fin du Fichier : Data-challenge-Alptis/main.py ---
+
+========================================
+
+--- Fichier : Data-challenge-Alptis/src/__init__.py (Python) ---
+
+--- Fin du Fichier : Data-challenge-Alptis/src/__init__.py ---
+
+========================================
+
+--- Fichier : Data-challenge-Alptis/src/config/__init__.py (Python) ---
+
+--- Fin du Fichier : Data-challenge-Alptis/src/config/__init__.py ---
+
+========================================
+
+--- Fichier : Data-challenge-Alptis/src/config/settings.py (Python) ---
+"""Configuration settings for the data pipeline."""
+
+CATEGORIES = ['consommations', 'impayes', 'reclamations', 'interactions']
+OUTPUT_DIR = "s3://projet-bdc-alptis-g1/data/processed"
+EMBEDDINGS_DIR = "s3://projet-bdc-alptis-g1/data/embeddings"
+
+PIPELINE_CONFIG = {
+    'train': {
+        'bucket': "s3://projet-bdc-data/alptis/training", 
+        'prefix': 'apprentissage', 
+        'date': '2023_11',
+        'date_ref': '2023-12-01',
+        'date_s1': '2022-12-01',
+        'date_s2': '2023-06-01'
+    },
+    'val': {
+        'bucket': "s3://projet-bdc-data/alptis/validation",   
+        'prefix': 'validation',    
+        'date': '2024_11',
+        'date_ref': '2024-12-01',
+        'date_s1': '2023-12-01',
+        'date_s2': '2024-06-01'
+    },
+    'eval': {
+        'bucket': "s3://projet-bdc-data/alptis/evaluation",  
+        'prefix': 'evaluation',    
+        'date': '2024_11',
+        'date_ref': '2024-12-01',
+        'date_s1': '2023-12-01',
+        'date_s2': '2024-06-01'
+    }
+}
+--- Fin du Fichier : Data-challenge-Alptis/src/config/settings.py ---
+
+========================================
+
+--- Fichier : Data-challenge-Alptis/src/features/__init__.py (Python) ---
+
+--- Fin du Fichier : Data-challenge-Alptis/src/features/__init__.py ---
+
+========================================
+
+--- Fichier : Data-challenge-Alptis/src/features/base.py (Python) ---
+import pandas as pd
+
+class FeatureEngineer:
+    """Base class for all feature engineers."""
+    def __init__(self, date_ref: str):
+        self.date_ref = pd.to_datetime(date_ref)
+
+    def transform(self, df_input: pd.DataFrame) -> pd.DataFrame:
+        raise NotImplementedError("Subclasses must implement the transform method.")
+        
+--- Fin du Fichier : Data-challenge-Alptis/src/features/base.py ---
+
+========================================
+
+--- Fichier : Data-challenge-Alptis/src/features/consommations.py (Python) ---
+import numpy as np
+import pandas as pd
+from .base import FeatureEngineer
+
+class ConsommationsEngineer(FeatureEngineer):
+    """Calculates features for health claims and usage."""
+    
+    def __init__(self, date_ref: str, date_s1: str, date_s2: str):
+        super().__init__(date_ref)
+        self.d_s1 = pd.to_datetime(date_s1)
+        self.d_s2 = pd.to_datetime(date_s2)
+        
+    def transform(self, df_input: pd.DataFrame) -> pd.DataFrame:
+        df = df_input.copy()
+        df['date_dt'] = pd.to_datetime(df['annee_mois_paiement'], format='%Y-%m')
+        
+        df = df[(df['date_dt'] >= self.d_s1) & (df['date_dt'] < self.date_ref)]
+
+        mask_s1 = (df['date_dt'] >= self.d_s1) & (df['date_dt'] < self.d_s2)
+        mask_s2 = (df['date_dt'] >= self.d_s2)
+
+        df['frais_S1'] = np.where(mask_s1, df['frais_reels'], 0)
+        df['frais_S2'] = np.where(mask_s2, df['frais_reels'], 0)
+
+        agg_dict = {
+            'nb_decomptes': 'sum',
+            'frais_reels': 'sum',
+            'reste_a_charge': 'sum',
+            'date_dt': 'max',
+            'annee_mois_paiement': 'nunique',
+            'frais_S1': 'sum',
+            'frais_S2': 'sum'
+            }
+
+        for cat in ['hospitalisation', 'soins_medicaux', 'pharmacie', 'optique', 'dentaire', 'divers']:
+            agg_dict[f'frais_reels_{cat}'] = 'sum'
+            agg_dict[f'reste_a_charge_{cat}'] = 'sum'
+            agg_dict[f'nb_decomptes_{cat}'] = 'sum'
+
+        #Agrégation
+        features = df.groupby('client_code').agg(agg_dict).reset_index()
+        features = features.rename(columns={
+            'frais_reels': 'total_frais_12m',
+            'reste_a_charge': 'total_rac_12m',
+            'date_dt': 'derniere_date_activite',
+            'annee_mois_paiement': 'nb_mois_actifs',
+            'frais_S1': 'sum_frais_s1',
+            'frais_S2': 'sum_frais_s2'
+        })
+
+        features['recence_mois'] = (self.date_ref.year - features['derniere_date_activite'].dt.year) * 12 + \
+                                   (self.date_ref.month - features['derniere_date_activite'].dt.month)
+        
+        features['tendance_evolution'] = (features['sum_frais_s2'] - features['sum_frais_s1'])
+        features['taux_rac'] = features['total_rac_12m'] / (features['total_frais_12m'] + 1)
+
+        colonnes_a_remplir = [col for col in features.columns if col not in ['client_code', 'recence_mois']]
+        features[colonnes_a_remplir] = features[colonnes_a_remplir].fillna(0)
+    
+        features = features.reset_index()
+
+        return features.drop(columns=['derniere_date_activite'])
+--- Fin du Fichier : Data-challenge-Alptis/src/features/consommations.py ---
+
+========================================
+
+--- Fichier : Data-challenge-Alptis/src/features/impayes.py (Python) ---
+import numpy as np
+import pandas as pd
+from .base import FeatureEngineer
+
+class ImpayesEngineer(FeatureEngineer):
+    """Calculates features for unpaid bills."""
+    
+    def transform(self, df_input: pd.DataFrame) -> pd.DataFrame:
+        df = df_input.copy()
+        date_cols = ['impaye_date_debut_action', 'impaye_date_fin_action']
+        
+        for col in date_cols:
+            df[col] = pd.to_datetime(df[col], errors='coerce')
+            
+        df = df[df['impaye_date_debut_action'] < self.date_ref]
+
+        gravite_map = {
+            '1er Impayé': 1, '2ème Impayé': 2, '1ere lettre de relance': 3,
+            'Mise en demeure': 4, 'Suspension de garanties': 5,
+            'Annonce du contentieux': 6, 'En recouvrement': 7
+        }
+        df['gravite_score'] = df['impaye_type_action'].map(gravite_map).fillna(0)
+
+        is_not_finished = df['impaye_date_fin_action'].isna()
+        finishes_later = df['impaye_date_fin_action'] > self.date_ref
+        df['impaye_actif'] = np.where(is_not_finished | finishes_later, 1, 0)
+
+        df_agg = df.groupby('client_code').agg(
+            nb_impayes_historique=('impaye_numero_dossier', 'count'),
+            montant_total_impayes=('impaye_montant_cotisation_impayee', 'sum'),
+            montant_moyen_impayes=('impaye_montant_cotisation_impayee', 'mean'),
+            montant_max_impayes=('impaye_montant_cotisation_impayee', 'max'),
+            date_dernier_impaye=('impaye_date_debut_action', 'max'),
+            gravite_max_atteinte=('gravite_score', 'max'),
+            est_en_impaye_actuellement=('impaye_actif', 'max')
+        ).reset_index()
+
+        df_agg['jours_depuis_dernier_impaye'] = (self.date_ref - df_agg['date_dernier_impaye']).dt.days
+        df_agg = df_agg.drop(columns=['date_dernier_impaye'])
+        
+        cols_montants = ['montant_total_impayes', 'montant_moyen_impayes', 'montant_max_impayes']
+        df_agg[cols_montants] = df_agg[cols_montants].fillna(0)
+        
+        return df_agg
+--- Fin du Fichier : Data-challenge-Alptis/src/features/impayes.py ---
+
+========================================
+
+--- Fichier : Data-challenge-Alptis/src/features/interactions.py (Python) ---
+import numpy as np
+import pandas as pd
+import torch
+from sentence_transformers import SentenceTransformer
+from sklearn.decomposition import PCA
+from .base import FeatureEngineer
+from src.utils.s3_client import S3Manager
+from src.config.settings import EMBEDDINGS_DIR
+
+class InteractionsEngineer(FeatureEngineer):
+    """Processes customer interactions and applies NLP to emails."""
+    
+    def __init__(self, date_ref: str, s3_manager: S3Manager, split_name: str):
+        super().__init__(date_ref)
+        self.s3 = s3_manager
+        self.split_name = split_name
+        self.embedding_path = f"{EMBEDDINGS_DIR}/{split_name}_mail_to_embedding.pkl"
+        self.pca_model_path = f"{EMBEDDINGS_DIR}/pca_model.pkl"
+
+    def _clean_text(self, df: pd.DataFrame) -> pd.DataFrame:
+        df['text_clean'] = df['interaction_texte_mail'].fillna('').str.lower()
+        df['text_clean'] = df['text_clean'].str.normalize('NFKD')\
+            .str.encode('ascii', errors='ignore')\
+            .str.decode('utf-8')
+        return df
+
+    def _apply_regex(self, df: pd.DataFrame) -> pd.DataFrame:
+        price_pattern = r'\b(?:cher|augmentation|tarif|prime|hausse|trop)\b'
+        comp_pattern = r'\b(?:devis|comparatif|ailleurs|concurrence|moins cher)\b'
+        depart_pattern = r'\b(?:resilier|resiliation|loi hamon|cloture|quitter|fin de contrat)\b'
+
+        df['has_price'] = df['text_clean'].str.contains(price_pattern, regex=True, na=False).astype(int)
+        df['has_competition'] = df['text_clean'].str.contains(comp_pattern, regex=True, na=False).astype(int)
+        df['has_departure'] = df['text_clean'].str.contains(depart_pattern, regex=True, na=False).astype(int)
+        return df
+
+    def _generate_embeddings(self, df: pd.DataFrame) -> tuple:
+        unique_mails = df['interaction_texte_mail'].dropna().unique().tolist()
+        
+        if self.s3.file_exists(self.embedding_path):
+            print(f"Loading embeddings from S3 for {self.split_name}.")
+            mail_to_embedding = self.s3.load_pickle(self.embedding_path)
+        else:
+            print(f"Calculating embeddings for {self.split_name}. Please wait.")
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            model = SentenceTransformer('paraphrase-multilingual-MiniLM-L12-v2', device=device)
+            raw_embeddings = model.encode(unique_mails, show_progress_bar=True, batch_size=32)
+            
+            mail_to_embedding = dict(zip(unique_mails, raw_embeddings))
+            self.s3.save_pickle(mail_to_embedding, self.embedding_path)
+
+        embeddings_matrix = np.array([mail_to_embedding[mail] for mail in unique_mails])
+        return unique_mails, embeddings_matrix
+
+    def _apply_pca(self, df: pd.DataFrame) -> pd.DataFrame:
+        if df['interaction_texte_mail'].isna().all():
+            return df
+            
+        unique_mails, embeddings_matrix = self._generate_embeddings(df)
+        
+        if self.split_name == 'train':
+            # Fit and save the PCA model on training data
+            pca = PCA(n_components=5)
+            pca_results = pca.fit_transform(embeddings_matrix)
+            self.s3.save_pickle(pca, self.pca_model_path)
+        else:
+            # Load and apply the existing PCA model for val and eval
+            if self.s3.file_exists(self.pca_model_path):
+                pca = self.s3.load_pickle(self.pca_model_path)
+                pca_results = pca.transform(embeddings_matrix)
+            else:
+                raise FileNotFoundError("PCA model not found. Please run the train split first.")
+        
+        semantic_cols = [f'semantic_axis_{i+1}' for i in range(5)]
+        df_semantic = pd.DataFrame(pca_results, columns=semantic_cols)
+        df_semantic['interaction_texte_mail'] = unique_mails
+        
+        df = pd.merge(df, df_semantic, on='interaction_texte_mail', how='left')
+        for col in semantic_cols:
+            df[col] = df[col].fillna(0)
+            
+        return df
+
+    def transform(self, df_input: pd.DataFrame) -> pd.DataFrame:
+        df = df_input.copy()
+        df['interaction_date'] = pd.to_datetime(df['interaction_date'])
+        
+        df = df[df['interaction_date'] < self.date_ref]
+        df = self._clean_text(df)
+        df = self._apply_regex(df)
+
+        date_3m = self.date_ref - pd.Timedelta(days=90)
+        df['is_recent_3m'] = (df['interaction_date'] >= date_3m).astype(int)
+
+        df = self._apply_pca(df)
+
+        agg_logic = {
+            'interaction_date': ['count', 'max', 'min'],
+            'is_recent_3m': ['sum'],
+            'has_price': ['sum'],
+            'has_competition': ['sum'],
+            'has_departure': ['sum'],
+            'interaction_est_transferee_service_reclamation': ['sum'],
+            'interaction_est_externalisee': [lambda x: (x == 0).sum()]
+        }
+
+        semantic_cols = [c for c in df.columns if 'semantic_axis' in c]
+        for col in semantic_cols:
+            agg_logic[col] = ['mean', 'max', 'last']
+
+        df_agg = df.sort_values('interaction_date').groupby('client_code').agg(agg_logic)
+
+        df_agg.columns = [
+            f"{col}_{stat}" if isinstance(stat, str) and stat != '<lambda>' else col 
+            for col, stat in df_agg.columns
+        ]
+        df_agg = df_agg.reset_index()
+
+        rename_map = {
+            'interaction_date_count': 'interaction_total_volume',
+            'interaction_date_max': 'interaction_last_date',
+            'interaction_date_min': 'interaction_first_date',
+            'is_recent_3m_sum': 'interaction_volume_3m',
+            'interaction_est_transferee_service_reclamation_sum': 'interaction_complaints',
+            'interaction_est_externalisee': 'interaction_internal'
+        }
+        df_agg = df_agg.rename(columns=rename_map)
+
+        df_agg['interaction_recency_days'] = (self.date_ref - df_agg['interaction_last_date']).dt.days
+        df_agg['interaction_tenure_days'] = (self.date_ref - df_agg['interaction_first_date']).dt.days
+
+        intervals = np.maximum(df_agg['interaction_total_volume'] - 1, 1)
+        df_agg['interaction_avg_days_between'] = (
+            df_agg['interaction_tenure_days'] - df_agg['interaction_recency_days']
+        ) / intervals
+
+        total_vol = df_agg['interaction_total_volume']
+        df_agg['interaction_rate_complaints'] = df_agg['interaction_complaints'] / total_vol
+        df_agg['interaction_rate_internal'] = df_agg['interaction_internal'] / total_vol
+        df_agg['interaction_velocity_ratio'] = df_agg['interaction_volume_3m'] / total_vol
+        df_agg['interaction_comparison_flag'] = (df_agg['has_competition_sum'] > 0).astype(int)
+
+        cols_to_drop = ['interaction_last_date', 'interaction_first_date']
+        return df_agg.drop(columns=cols_to_drop)
+--- Fin du Fichier : Data-challenge-Alptis/src/features/interactions.py ---
+
+========================================
+
+--- Fichier : Data-challenge-Alptis/src/features/reclamations.py (Python) ---
+import numpy as np
+import pandas as pd
+from .base import FeatureEngineer
+
+class ReclamationsEngineer(FeatureEngineer):
+    """Calculates features for formal complaints."""
+    
+    def transform(self, df_input: pd.DataFrame) -> pd.DataFrame:
+        df = df_input.copy()
+        date_cols = ['recla_date_reception', 'recla_date_cloture']
+        
+        for col in date_cols:
+            df[col] = pd.to_datetime(df[col], errors='coerce')
+            
+        df = df[df['recla_date_reception'] < self.date_ref]
+
+        is_closed = (df['recla_date_cloture'].notna()) & (df['recla_date_cloture'] <= self.date_ref)
+        df['est_clos_date_ref'] = np.where(is_closed, 1, 0)
+
+        df['duree_traitement'] = np.where(
+            df['est_clos_date_ref'] == 1,
+            (df['recla_date_cloture'] - df['recla_date_reception']).dt.days,
+            (self.date_ref - df['recla_date_reception']).dt.days
+        )
+        df['duree_traitement'] = df['duree_traitement'].clip(lower=0)
+
+        df['is_sensible'] = df['recla_est_sensible'].astype(str).apply(lambda x: 1 if 'oui' in x.lower() else 0)
+        
+        gravite_map = {
+            'Gestion du contrat': 1, 'Souscription du contrat (hors prime)': 2,
+            'Prime / Cotisation': 3, 'Sinistre / Prise en charge': 4,
+            'Résiliation / Fin de contrat': 5
+        }
+        df['gravite_score'] = df['recla_motif_acpr'].map(gravite_map).fillna(3)
+        df.loc[df['is_sensible'] == 1, 'gravite_score'] += 2
+        df['is_negative'] = df['recla_solution_trouvee'].astype(str).apply(lambda x: 1 if 'negative' in x.lower() else 0)
+
+        df['cnt_sinistre'] = (df['recla_motif_acpr'] == 'Sinistre / Prise en charge').astype(int)
+        df['cnt_resiliation'] = (df['recla_motif_acpr'] == 'Résiliation / Fin de contrat').astype(int)
+        df['cnt_en_cours'] = (df['est_clos_date_ref'] == 0).astype(int)
+
+        df_agg = df.groupby('client_code').agg(
+            nb_reclamations=('recla_date_reception', 'count'),
+            date_derniere_recla=('recla_date_reception', 'max'),
+            nb_sinistres=('cnt_sinistre', 'sum'),
+            nb_resili_demandes=('cnt_resiliation', 'sum'),
+            nb_sensibles=('is_sensible', 'sum'),
+            nb_reponses_negatives=('is_negative', 'sum'),
+            nb_en_cours=('cnt_en_cours', 'sum'),
+            gravite_max=('gravite_score', 'max'),
+            duree_traitement_moy=('duree_traitement', 'mean')
+        ).reset_index()
+
+        df_agg['jours_depuis_derniere_recla'] = (self.date_ref - df_agg['date_derniere_recla']).dt.days
+        df_agg = df_agg.drop(columns=['date_derniere_recla'])
+        
+        return df_agg.fillna(0)
+--- Fin du Fichier : Data-challenge-Alptis/src/features/reclamations.py ---
+
+========================================
+
+--- Fichier : Data-challenge-Alptis/src/modelisation/train.py (Python) ---
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+from catboost import CatBoostClassifier
+from sklearn.metrics import roc_auc_score, roc_curve, auc, confusion_matrix, ConfusionMatrixDisplay
+import shap
+from sklearn.model_selection import StratifiedKFold
+from sklearn.metrics import roc_auc_score, classification_report
+import numpy as np
+from catboost import CatBoostClassifier
+
+def charger_et_fusionner_donnees(split_name, path_base="s3://projet-bdc-alptis-g1/data/processed/"):
+    """
+    Charge les 5 tables d'un split donné (train, val ou eval) et les fusionne.
+    """
+    print(f"Chargement des données : {split_name.upper()}...")
+    
+    # Chargement dynamique
+    df_portefeuille = pd.read_csv(f"{path_base}{split_name}_portefeuille_traitees.csv", sep=";", engine="python")
+    df_consommations = pd.read_csv(f"{path_base}{split_name}_consommations_traitees.csv", sep=";", engine="python")
+    df_reclamations = pd.read_csv(f"{path_base}{split_name}_reclamations_traitees.csv", sep=";", engine="python")
+    df_impayes = pd.read_csv(f"{path_base}{split_name}_impayes_traitees.csv", sep=";", engine="python")
+    df_interactions = pd.read_csv(f"{path_base}{split_name}_interactions_traitees.csv", sep=";", engine="python")
+
+    # Jointure
+    df_merged = df_portefeuille.merge(df_consommations, on='client_code', how='left') \
+                               .merge(df_reclamations, on='client_code', how='left') \
+                               .merge(df_impayes, on='client_code', how='left') \
+                               .merge(df_interactions, on='client_code', how='left')
+    
+    return df_merged
+
+if __name__ == "__main__" :
+
+    df_train = charger_et_fusionner_donnees("train")
+    df_val = charger_et_fusionner_donnees("val")
+    df_eval = charger_et_fusionner_donnees("eval")
+
+    # DÉFINITION DES FEATURES
+    target = 'target_resiliation_6mois'
+    common_features = list(set(df_train.columns) & set(df_val.columns) & set(df_eval.columns) - {target})
+    features_finales = [f for f in common_features if f not in ['client_code']]
+
+    X_train = df_train[features_finales].copy()
+    y_train = df_train[target]
+    X_val = df_val[features_finales].copy()
+    y_val = df_val[target]
+
+    # SUPPRESSION DES DATES BRUTES (Pour éviter le crash "NaT")
+    date_cols = [
+        "client_date_debut_effet_garantie",
+        "client_nps_date_reponse_n",
+        "client_nps_date_reponse_n_moins1"
+    ]
+
+    for col in date_cols:
+        if col in X_train.columns:
+            X_train = X_train.drop(columns=[col])
+        if col in X_val.columns:
+            X_val = X_val.drop(columns=[col])
+
+    # Sécurité : on supprime toute colonne datetime résiduelle
+    datetime_cols = X_train.select_dtypes(include=['datetime', 'datetimetz']).columns.tolist()
+    if datetime_cols:
+        X_train = X_train.drop(columns=datetime_cols)
+        X_val = X_val.drop(columns=datetime_cols)
+
+    # SÉCURISATION DES CATÉGORIES (Pour éviter le crash "NoneType")
+    cat_cols = X_train.select_dtypes(include=['object', 'category']).columns.tolist()
+
+    for col in cat_cols:
+        # On remplit les vides d'ABORD, puis on convertit en texte pur
+        X_train[col] = X_train[col].fillna('Manquant').astype(str)
+        X_val[col] = X_val[col].fillna('Manquant').astype(str)
+
+    print("Dates supprimées avec succès.")
+    print(f"Nombre de variables catégorielles détectées et sécurisées : {len(cat_cols)}")
+
+
+
+    # Paramètres optimisés
+    params = {
+        "iterations": 2000, 
+        "learning_rate": 0.05,
+        "depth": 6,
+        "auto_class_weights": "Balanced",
+        "loss_function": "Logloss",
+        "eval_metric": "AUC",
+        "random_seed": 42,
+        "verbose": 0
+    }
+
+    # Initialisation de la validation croisée stratifiée
+    skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+
+    oof_preds = np.zeros(len(X_train)) # Pour l'évaluation sur le Train
+    val_preds = np.zeros(len(X_val))   # Pour l'évaluation sur la Validation
+    models = []                        # On va stocker nos 5 modèles
+
+    print("=== Lancement de la Cross-Validation Stratifiée CatBoost (Ensembling OOF) ===\n")
+
+    for fold, (train_idx, valid_idx) in enumerate(skf.split(X_train, y_train)):
+        X_fold_train, y_fold_train = X_train.iloc[train_idx], y_train.iloc[train_idx]
+        X_fold_valid, y_fold_valid = X_train.iloc[valid_idx], y_train.iloc[valid_idx]
+        
+        # Entraînement avec Early Stopping
+        model = CatBoostClassifier(**params)
+        model.fit(
+            X_fold_train, y_fold_train,
+            eval_set=(X_fold_valid, y_fold_valid),
+            cat_features=cat_cols,
+            early_stopping_rounds=100,
+            verbose=200
+        )
+        
+        # Stockage des prédictions
+        oof_preds[valid_idx] = model.predict_proba(X_fold_valid)[:, 1]
+        val_preds += model.predict_proba(X_val)[:, 1] / skf.n_splits # Moyenne de l'ensemble
+        models.append(model)
+        
+        best_iter = model.get_best_iteration()
+        fold_auc = model.get_best_score()['validation']['AUC']
+        print(f"Fold {fold+1} terminé | Meilleure itération: {best_iter} | AUC: {fold_auc:.4f}")
+
+    # Évaluation globale
+    oof_auc = roc_auc_score(y_train, oof_preds)
+    val_auc = roc_auc_score(y_val, val_preds)
+
+    print("\n" + "="*60)
+    print(f"=== OOF AUC (Performances réelles sur l'historique) : {oof_auc:.4f}")
+    print(f"=== AUC Validation (Ensemble des 5 modèles)         : {val_auc:.4f}")
+    print("="*60)
+
+    # Variables pour les graphes suivants
+    y_val_proba = val_preds
+    y_pred = (val_preds > 0.5).astype(int)
+
+    print("\n=== Classification Report (Ensemble sur Set de Validation) ===")
+    print(classification_report(y_val, y_pred, target_names=["Non-résiliant", "Résiliant"]))
+
+    fpr, tpr, thresholds = roc_curve(y_val, y_val_proba)
+
+    fig, axes = plt.subplots(1, 2, figsize=(16, 6))
+    fig.suptitle("Overall Model Evaluation (5-Fold Ensemble)", fontsize=16, fontweight='bold')
+
+    # ROC CURVE
+    axes[0].plot(fpr, tpr, color="steelblue", lw=2, label=f"CatBoost Ensemble (AUC = {val_auc:.4f})")
+    axes[0].plot([0, 1], [0, 1], color="gray", linestyle="--", lw=1, label="Random Model")
+    axes[0].fill_between(fpr, tpr, alpha=0.08, color="steelblue")
+    axes[0].set_title("ROC Curve", fontsize=14)
+    axes[0].set_xlabel("False Positive Rate (FPR)", fontsize=12)
+    axes[0].set_ylabel("True Positive Rate (TPR)", fontsize=12)
+    axes[0].legend(loc="lower right", fontsize=11)
+    axes[0].set_xlim([0, 1])
+    axes[0].set_ylim([0, 1.02])
+    axes[0].grid(alpha=0.3)
+
+    # CONFUSION MATRIX
+    cm = confusion_matrix(y_val, y_pred)
+    disp = ConfusionMatrixDisplay(confusion_matrix=cm, display_labels=["Non-churn", "Churn"])
+    disp.plot(ax=axes[1], colorbar=False, cmap="Blues")
+
+    total = cm.sum()
+    for i in range(cm.shape[0]):
+        for j in range(cm.shape[1]):
+            pct = cm[i, j] / total * 100
+            axes[1].text(j, i + 0.25, f"({pct:.1f}%)",
+                        ha='center', va='center',
+                        fontsize=11, fontweight='bold',
+                        color="white" if cm[i, j] > cm.max() / 2 else "gray")
+
+    axes[1].set_title("Confusion Matrix", fontsize=14)
+    axes[1].set_xlabel("Predicted Label", fontsize=12)
+    axes[1].set_ylabel("True Label", fontsize=12)
+
+    plt.tight_layout()
+    plt.savefig("reports/figures/model_results.png", dpi=300, bbox_inches='tight')
+    plt.close()
+
+    # Shap values
+    
+
+    # Exclure les dates car SHAP n'aime pas les objets datetime bruts
+    datetime_cols = X_train.select_dtypes(include=["datetime", "datetimetz"]).columns.tolist()
+    X_train_shap = X_train.drop(columns=datetime_cols) if datetime_cols else X_train
+    X_val_shap = X_val.drop(columns=datetime_cols) if datetime_cols else X_val
+
+    print("Calcul des valeurs SHAP basé sur un seul modèle")
+    # On utilise un des modèles de l'ensemble pour l'explicabilité 
+    model_shap = models[0] 
+
+    explainer = shap.TreeExplainer(model_shap)
+    shap_values = explainer(X_val_shap)
+
+    shap.summary_plot(shap_values, X_val_shap)
+    plt.savefig("reports/figures/shap_summary_plot.png", bbox_inches='tight', dpi=300)
+    plt.close()
+--- Fin du Fichier : Data-challenge-Alptis/src/modelisation/train.py ---
+
+========================================
+
+--- Fichier : Data-challenge-Alptis/src/pipeline/__init__.py (Python) ---
+
+--- Fin du Fichier : Data-challenge-Alptis/src/pipeline/__init__.py ---
+
+========================================
+
+--- Fichier : Data-challenge-Alptis/src/pipeline/orchestrator.py (Python) ---
+from src.utils.s3_client import S3Manager
+from src.config.settings import PIPELINE_CONFIG, CATEGORIES, OUTPUT_DIR
+from src.features.consommations import ConsommationsEngineer
+from src.features.impayes import ImpayesEngineer
+from src.features.reclamations import ReclamationsEngineer
+from src.features.interactions import InteractionsEngineer
+
+class ChurnDataPipeline:
+    """Runs the feature engineering pipeline across all splits."""
+    
+    def __init__(self):
+        self.s3 = S3Manager()
+
+    def run(self):
+        print("Starting data pipeline.")
+
+        for split, conf in PIPELINE_CONFIG.items():
+            print(f"\nProcessing split: {split.upper()}")
+            
+            engineers = {
+                'consommations': ConsommationsEngineer(conf['date_ref'], conf['date_s1'], conf['date_s2']),
+                'impayes': ImpayesEngineer(conf['date_ref']),
+                'reclamations': ReclamationsEngineer(conf['date_ref']),
+                'interactions': InteractionsEngineer(conf['date_ref'], self.s3, split)
+            }
+
+            for cat in CATEGORIES:
+                file_name = f"{conf['prefix']}_{cat}_{conf['date']}.csv"
+                full_path = f"{conf['bucket']}/{file_name}"
+
+                try:
+                    df_raw = self.s3.load_csv(full_path)
+                    print(f"Loaded {cat} ({len(df_raw)} rows).")
+
+                    df_features = engineers[cat].transform(df_raw)
+                    
+                    out_path = f"{OUTPUT_DIR}/{split}_{cat}_traitees.csv"
+                    self.s3.save_csv(df_features, out_path)
+                    print(f"Saved {cat} features to S3.")
+
+                except FileNotFoundError:
+                    print(f"File {full_path} not found. Skipping.")
+                except Exception as e:
+                    print(f"Failed to process {cat} in {split}. Error: {e}")
+
+        print("\nPipeline execution complete.")
+--- Fin du Fichier : Data-challenge-Alptis/src/pipeline/orchestrator.py ---
+
+========================================
+
+--- Fichier : Data-challenge-Alptis/src/utils/__init__.py (Python) ---
+
+--- Fin du Fichier : Data-challenge-Alptis/src/utils/__init__.py ---
+
+========================================
+
+--- Fichier : Data-challenge-Alptis/src/utils/s3_client.py (Python) ---
+import os
+import pickle
+import pandas as pd
+import s3fs
+from dotenv import load_dotenv
+
+# Load variables from the .env file
+load_dotenv()
+
+class S3Manager:
+    """Manages S3 connections and file operations."""
+    
+    def __init__(self):
+        endpoint_url = "https://" + os.environ.get("AWS_S3_ENDPOINT", "")
+        self.fs = s3fs.S3FileSystem(
+            client_kwargs={'endpoint_url': endpoint_url},
+            key=os.environ.get('AWS_ACCESS_KEY_ID'),
+            secret=os.environ.get('AWS_SECRET_ACCESS_KEY'),
+            token=os.environ.get('AWS_SESSION_TOKEN')
+        )
+
+    def load_csv(self, path: str, sep: str = ";") -> pd.DataFrame:
+        with self.fs.open(path, mode="rb") as f:
+            return pd.read_csv(f, sep=sep)
+
+    def save_csv(self, df: pd.DataFrame, path: str, index: bool = False):
+        with self.fs.open(path, mode="wb") as f:
+            df.to_csv(f, sep=";", index=index)
+
+    def file_exists(self, path: str) -> bool:
+        return self.fs.exists(path)
+
+    def load_pickle(self, path: str):
+        with self.fs.open(path, mode="rb") as f:
+            return pickle.load(f)
+
+    def save_pickle(self, obj, path: str):
+        with self.fs.open(path, mode="wb") as f:
+            pickle.dump(obj, f)
+--- Fin du Fichier : Data-challenge-Alptis/src/utils/s3_client.py ---
+
+========================================
+
+================================================================================
+Résumé de l'Analyse :
+  Nombre de fichiers Python (.py) traités : 18
+  Nombre total d'éléments de contenu traités : 18
+================================================================================
